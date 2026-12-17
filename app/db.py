@@ -71,7 +71,7 @@ pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=3 if ON_VERCEL else 6, 
                       kwargs={"row_factory": dict_row, "connect_timeout": 20, **_hostaddr(DATABASE_URL)},
                       max_idle=240, configure=_configure,  # Neon closes idle links after ~5 min
                       check=ConnectionPool.check_connection if ON_VERCEL else None)
-SCHEMA_VERSION = "3"  # bump whenever schema.sql changes
+SCHEMA_VERSION = "4"  # bump whenever schema.sql changes
 _ready = False
 _ready_lock = threading.Lock()
 

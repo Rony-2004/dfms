@@ -242,7 +242,37 @@ def sub_admins(request: Request):
 
 @app.post("/api/subadmins")
 async def add_sub_admin(request: Request):
-    return ok({"password": S.save_sub_admin(current_user(request), await body(request))})
+    return ok({"id": S.save_sub_admin(current_user(request), await body(request))})
+
+
+@app.post("/api/members/assign")
+async def assign(request: Request):
+    d = await body(request)
+    return ok({"count": S.assign_members(current_user(request), d.get("member_ids"), d.get("user_id"))})
+
+
+@app.post("/api/subadmins/{user_id}/sheet")
+def make_sheet(request: Request, user_id: int):
+    from urllib.parse import quote as urlquote
+    name, text = S.make_sheet(current_user(request), user_id)
+    return Response(text.encode("utf-8"), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{urlquote(name)}",
+                             "X-Filename": urlquote(name)})
+
+
+@app.get("/api/sheets")
+def sheets(request: Request):
+    return ok(S.list_sheets(current_user(request)))
+
+
+@app.post("/api/sheets/preview")
+async def sheet_preview(request: Request):
+    return ok(S.preview_sheet(current_user(request), (await body(request)).get("csv", "")))
+
+
+@app.post("/api/sheets/import")
+async def sheet_import(request: Request):
+    return ok(S.import_sheet(current_user(request), (await body(request)).get("csv", "")))
 
 
 @app.put("/api/subadmins/{user_id}")
@@ -351,6 +381,27 @@ def manifest():
 
 
 app.mount("/static", StaticFiles(directory=PUBLIC / "static", check_dir=False), name="static")
+
+
+@app.get("/collector")
+def collector_redirect():
+    return RedirectResponse("/collector/")
+
+
+@app.get("/collector/")
+def collector_page():
+    return FileResponse(PUBLIC / "collector" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/collector/manifest.webmanifest")
+def collector_manifest():
+    return FileResponse(PUBLIC / "collector" / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.post("/collector/receive")
+def collector_receive():
+    # Normally the installed app's service worker catches shared files; this is only a fallback.
+    return RedirectResponse("/collector/?shared=0", status_code=303)
 
 
 @app.get("/{path:path}")

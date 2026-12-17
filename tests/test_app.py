@@ -44,19 +44,10 @@ def run():
         assert check(web.get("/api/me"))["is_admin"]
         assert not check(web.get("/api/status"))["setup_needed"]
 
-        # Areas, then a sub admin who gets one of them
+        # Areas and members
         a1 = check(web.post("/api/areas", json={"name": "Park Circus"}))
         a2 = check(web.post("/api/areas", json={"name": "Topsia"}))
         assert "already" in check(web.post("/api/areas", json={"name": "park circus"}), ok=False)
-        pw = check(web.post("/api/subadmins", json={"name": "Sabir Khan", "mobile": "9000000001", "username": "sabir",
-                                                     "password": "pass1234", "area_ids": [a1]}))["password"]
-        assert pw == "pass1234"
-        assert "taken" in check(web.post("/api/subadmins", json={"name": "S", "username": "SABIR"}), ok=False)
-        subs = check(web.get("/api/subadmins"))
-        sabir_id = subs[0]["id"]
-        assert [a["name"] for a in subs[0]["areas"]] == ["Park Circus"]
-        assert next(a for a in check(web.get("/api/areas")) if a["id"] == a1)["admin_username"] == "sabir"
-
         start = date.today().replace(day=1)
         k = start.year * 12 + start.month - 1 - 3
         joined = date(k // 12, k % 12 + 1, 1)  # joined 3 months ago -> 4 months due
@@ -64,93 +55,127 @@ def run():
                                                   "monthly_fee": 300, "joined_on": joined.isoformat()}))
         m2 = check(web.post("/api/members", json={"name": "Karim Ali", "mobile": "9876500000", "area_id": a2,
                                                   "monthly_fee": 500, "joined_on": joined.isoformat()}))
+        m3 = check(web.post("/api/members", json={"name": "Salma Begum", "area_id": a2, "monthly_fee": 200,
+                                                  "joined_on": joined.isoformat()}))
         assert "already" in check(web.post("/api/members", json={"name": "X", "mobile": "9876543210", "area_id": a1,
                                                                  "monthly_fee": 1}), ok=False)
         mem = check(web.get(f"/api/members/{m1}"))
         assert mem["due_months"] == 4 and mem["due_amount"] == 1200 and mem["member_no"] == f"M{m1:05d}"
 
-        # Admin takes 2 months: paid, and nothing to settle (the admin has the cash)
+        # Admin takes 2 months himself: paid, nothing to settle
         q = check(web.get(f"/api/members/{m1}/quote?months=2"))
         assert q["amount"] == 600 and "2 months" in q["text"], q
         r = check(web.post("/api/payments", json={"member_id": m1, "months": 2, "mode": "CASH"}))
         assert r["status"] == "PAID" and r["amount"] == 600 and re.match(r"R\d\d-00001", r["receipt_no"])
         assert "UPI" in check(web.post("/api/payments", json={"member_id": m1, "months": 1, "mode": "ONLINE"}), ok=False)
         assert check(web.get(f"/api/members/{m1}"))["due_months"] == 2
-        assert check(web.get("/api/summary"))["to_settle"] == 0
 
-        # Sub admin: own area only, cannot add members/areas/sub admins; marks paid at once
+        # Area admin: name + mobile only, no login
+        sabir_id = check(web.post("/api/subadmins", json={"name": "Sabir Khan", "mobile": "9000000001"}))["id"]
+        assert "already" in check(web.post("/api/subadmins", json={"name": "sabir khan"}), ok=False)
+        assert "No members" in check(web.post(f"/api/subadmins/{sabir_id}/sheet"), ok=False)
+        assert check(web.post("/api/members/assign", json={"member_ids": [m1, m2], "user_id": sabir_id}))["count"] == 2
+        assert "Tick" in check(web.post("/api/members/assign", json={"member_ids": [], "user_id": sabir_id}), ok=False)
+        by = {m["id"]: m for m in check(web.get("/api/members?all=1"))}
+        assert by[m1]["collector_name"] == "Sabir Khan" and by[m3]["collector_id"] is None
+        assert check(web.get("/api/subadmins"))[0]["members"] == 2
+        with tx() as c:
+            uname = c.execute("SELECT username FROM users WHERE id = %s", (sabir_id,)).fetchone()["username"]
         check(web.post("/api/logout"))
-        sabir = check(web.post("/api/login", json={"username": "sabir", "password": "pass1234"}))
-        assert sabir["must_change"] and not sabir["is_admin"]
-        check(web.post("/api/password", json={"old": "pass1234", "new": "sabir999"}))
-        assert [m["name"] for m in check(web.get("/api/members"))] == ["Rahim Uddin"]
-        assert "not found" in check(web.get(f"/api/members/{m2}"), ok=False).lower()
-        assert "main admin" in check(web.post("/api/members", json={"name": "Y", "area_id": a1, "monthly_fee": 5}), ok=False)
-        assert "main admin" in check(web.post("/api/areas", json={"name": "Z"}), ok=False)
-        assert "main admin" in check(web.get("/api/subadmins"), ok=False)
-        p1 = check(web.post("/api/payments", json={"member_id": m1, "months": 1, "mode": "CASH"}))
-        p2 = check(web.post("/api/payments", json={"member_id": m1, "months": 1, "mode": "ONLINE", "reference": "UTR1"}))
-        assert p1["status"] == "PAID" and p2["amount"] == 300
-        assert check(web.get(f"/api/members/{m1}"))["due_months"] == 0, "paid at once"
-        assert "main admin can take advance" in check(web.post("/api/payments", json={"member_id": m1, "months": 1}), ok=False)
-        assert "main admin" in check(web.put(f"/api/payments/{p1['id']}", json={"mode": "CASH"}), ok=False)
-        s = check(web.get("/api/summary"))
-        assert s["today"] == 600 and s["to_settle"] == 600, s
-        assert "main admin" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 600}), ok=False)
-
-        # Main admin sees the same; cancels a wrong one; settles the cash
-        check(web.post("/api/logout"))
+        assert "Wrong" in check(web.post("/api/login", json={"username": uname, "password": "x"}), ok=False)
         check(web.post("/api/login", json={"username": "admin", "password": "secret99"}))
+
+        # Export his sheet, he marks it in the Collector app, admin uploads it
+        resp = web.post(f"/api/subadmins/{sabir_id}/sheet")
+        assert resp.status_code == 200 and "Sabir" in resp.headers["x-filename"]
+        sheet = resp.text
+        assert sheet.lstrip("\ufeff").startswith("DFMS SHEET") and "Rahim Uddin" in sheet and "Salma" not in sheet
+        sheet_id = re.search(r"Sheet ID,(\w+)", sheet).group(1)
+        lines = sheet.lstrip("\ufeff").splitlines()
+        head = lines.index(next(x for x in lines if x.startswith("Member no")))
+        cols = lines[head].split(",")
+
+        def filled(marks):
+            out = lines[:head + 1]
+            for line in lines[head + 1:]:
+                cells = line.split(",")
+                no = cells[0]
+                if no in marks:
+                    status, months, mode, ref = marks[no]
+                    for name, value in (("Status", status), ("Months paid", months), ("Mode", mode),
+                                        ("Reference", ref), ("Date", date.today().isoformat())):
+                        cells[cols.index(name)] = str(value)
+                out.append(",".join(cells))
+            return "\r\n".join(out)
+
+        no1, no2 = f"M{m1:05d}", f"M{m2:05d}"
+        bad = filled({no1: ("PAID", 9, "CASH", ""), no2: ("MAYBE", "", "", "")})
+        pv = check(web.post("/api/sheets/preview", json={"csv": bad}))
+        assert pv["errors"] == 2 and pv["paid"] == 0, pv
+        assert "not a DFMS" in check(web.post("/api/sheets/preview", json={"csv": "a,b\n1,2"}), ok=False)
+        good = filled({no1: ("PAID", 2, "CASH", ""), no2: ("UNPAID", "", "", "")})
+        pv = check(web.post("/api/sheets/preview", json={"csv": good}))
+        assert pv["paid"] == 1 and pv["amount"] == 600 and pv["unpaid"] == 1 and pv["sheet"]["collector"] == "Sabir Khan", pv
+        assert check(web.get(f"/api/members/{m1}"))["due_months"] == 2, "preview saves nothing"
+        done = check(web.post("/api/sheets/import", json={"csv": good}))
+        assert done["paid"] == 1 and done["amount"] == 600
+        assert check(web.get(f"/api/members/{m1}"))["due_months"] == 0
+        assert "already uploaded" in check(web.post("/api/sheets/import", json={"csv": good}), ok=False)
+        pay = check(web.get("/api/payments"))[0]
+        assert pay["collected_by"] == "Sabir Khan" and pay["settlement_id"] is None
+        assert check(web.get("/api/sheets"))[0]["paid_amount"] == 600
+
+        # A second sheet: Rahim is paid up now, so marking him paid is skipped
+        s2 = web.post(f"/api/subadmins/{sabir_id}/sheet").text
+        lines = s2.lstrip("\ufeff").splitlines()
+        pv = check(web.post("/api/sheets/preview", json={"csv": filled({no1: ("PAID", 1, "CASH", ""),
+                                                                           no2: ("PAID", 1, "ONLINE", "UTR5")})}))
+        assert pv["skipped"] == 1 and pv["paid"] == 1 and pv["amount"] == 500, pv
+        check(web.post("/api/sheets/import", json={"csv": filled({no2: ("PAID", 1, "ONLINE", "UTR5")})}))
+
+        # Settle his cash month by month; admin can edit and cancel
         s = check(web.get("/api/summary"))
-        assert s["to_settle"] == 600 and s["to_settle_count"] == 2 and s["month"] == 1200
-        assert "newer payment" in check(web.post(f"/api/payments/{p1['id']}/reject", json={"reason": "x"}), ok=False)
-        e = check(web.put(f"/api/payments/{p2['id']}", json={"mode": "ONLINE", "reference": "UTR9"}))
+        assert s["to_settle"] == 1100, s
+        last = check(web.get("/api/payments"))[0]
+        assert last["mode"] == "ONLINE" and last["reference"] == "UTR5"
+        e = check(web.put(f"/api/payments/{last['id']}", json={"mode": "ONLINE", "reference": "UTR9"}))
         assert e["reference"] == "UTR9"
-        assert "future" in check(web.put(f"/api/payments/{p2['id']}", json={"mode": "CASH", "paid_on": "2999-01-01"}), ok=False)
-        check(web.post(f"/api/payments/{p2['id']}/reject", json={"reason": "Wrong UTR"}))
-        assert check(web.get(f"/api/members/{m1}"))["due_months"] == 1
-        assert check(web.get("/api/subadmins"))[0]["to_settle"] == 300
+        assert "future" in check(web.put(f"/api/payments/{last['id']}", json={"mode": "CASH", "paid_on": "2999-01-01"}), ok=False)
+        check(web.post(f"/api/payments/{last['id']}/reject", json={"reason": "Wrong"}))
+        assert check(web.get("/api/subadmins"))[0]["to_settle"] == 600
         assert "still has" in check(web.delete(f"/api/users/{sabir_id}"), ok=False)
-        assert "changed" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 600}), ok=False)
         ym = __import__("datetime").datetime.now(__import__("app.db", fromlist=["IST"]).IST).strftime("%Y-%m")
         months = check(web.get("/api/subadmins"))[0]["months"]
-        assert months == [{"month": ym, "amount": 300, "payments": 1}], months
-        assert "Wrong month" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 300, "month": "x"}), ok=False)
-        assert "Nothing" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 300, "month": "2001-01"}), ok=False)
+        assert months == [{"month": ym, "amount": 600, "payments": 1}], months
+        assert "Wrong month" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 600, "month": "x"}), ok=False)
+        assert "changed" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 5, "month": ym}), ok=False)
         assert check(web.post(f"/api/subadmins/{sabir_id}/settle",
-                              json={"amount": 300, "month": ym})) == {"amount": 300, "payments": 1}
+                              json={"amount": 600, "month": ym})) == {"amount": 600, "payments": 1}
         assert check(web.get("/api/subadmins"))[0]["to_settle"] == 0
         assert len(check(web.get(f"/api/subadmins/{sabir_id}/settlements"))) == 1
-        assert "settled" in check(web.post(f"/api/payments/{p1['id']}/reject", json={"reason": "x"}), ok=False)
-        assert "Nothing" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 0}), ok=False)
 
-        # Give Topsia too; fee change applies from this month only
-        check(web.put(f"/api/subadmins/{sabir_id}", json={"name": "Sabir Khan", "mobile": "", "area_ids": [a1, a2]}))
-        assert len(check(web.get("/api/subadmins"))[0]["areas"]) == 2
-        check(web.put(f"/api/members/{m2}", json={"name": "Karim Ali", "mobile": "9876500000", "area_id": a2,
-                                                  "monthly_fee": 700, "joined_on": joined.isoformat()}))
-        assert check(web.get(f"/api/members/{m2}/quote?months=4"))["amount"] == 500 * 3 + 700
+        # Fee change applies from this month only
+        check(web.put(f"/api/members/{m3}", json={"name": "Salma Begum", "area_id": a2, "monthly_fee": 700,
+                                                  "joined_on": joined.isoformat()}))
+        assert check(web.get(f"/api/members/{m3}/quote?months=4"))["amount"] == 200 * 3 + 700
 
-        # Exports, password reset, block, delete
+        # Exports, block, delete
         csv_text = web.get("/export/payments.csv").text
         assert "Rahim Uddin" in csv_text and "Cancelled" in csv_text
         assert "Karim Ali" in web.get("/export/members.csv").text
-        temp = check(web.post(f"/api/users/{sabir_id}/reset"))["password"]
         check(web.post(f"/api/users/{sabir_id}/active", json={"active": False}))
-        check(web.post("/api/logout"))
-        assert "turned off" in check(web.post("/api/login", json={"username": "sabir", "password": temp}), ok=False)
-        check(web.post("/api/login", json={"username": "admin", "password": "secret99"}))
+        assert "blocked" in check(web.post(f"/api/subadmins/{sabir_id}/sheet"), ok=False)
         check(web.delete(f"/api/users/{sabir_id}"))
         assert check(web.get("/api/subadmins")) == []
         assert check(web.get("/api/payments"))[0]["collected_by"] == "Sabir Khan", "old receipts keep the name"
-        pw2 = check(web.post("/api/subadmins", json={"name": "Temp", "username": "temp1", "area_ids": []}))["password"]
-        tid = check(web.get("/api/subadmins"))[0]["id"]
+        assert check(web.get(f"/api/members/{m1}"))["active"]
+        tid = check(web.post("/api/subadmins", json={"name": "Temp"}))["id"]
         check(web.delete(f"/api/users/{tid}"))
-        check(web.post("/api/subadmins", json={"name": "Again", "username": "temp1", "password": pw2}))
+        check(web.post("/api/subadmins", json={"name": "Temp"}))
         assert "own login" in check(web.delete(f"/api/users/{check(web.get('/api/me'))['id']}"), ok=False)
         check(web.post("/api/logout"))
-        assert "Wrong" in check(web.post("/api/login", json={"username": "sabir", "password": temp}), ok=False)
         assert web.get("/").status_code == 200 and "<html" in web.get("/members").text.lower()
+        assert "Collector" in web.get("/collector/").text
 
         with tx() as c:
             c.execute("DROP SCHEMA dfms_test CASCADE")

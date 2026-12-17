@@ -1,0 +1,28 @@
+{
+  "id": "/collector/",
+  "name": "DFMS Collector",
+  "short_name": "Collector",
+  "description": "Mark Paid / Not paid on your sheet, offline",
+  "start_url": "/collector/",
+  "scope": "/collector/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f5f6f8",
+  "theme_color": "#0b0c10",
+  "icons": [
+    { "src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/static/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "share_target": {
+    "action": "/collector/receive",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [{ "name": "sheet", "accept": ["text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel", ".csv"] }]
+    }
+  },
+  "file_handlers": [
+    { "action": "/collector/", "accept": { "text/csv": [".csv"] } }
+  ]
+}

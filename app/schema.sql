@@ -138,3 +138,19 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS ix_payments_unsettled ON payments (collected_by) WHERE settlement_id IS NULL;
+
+-- ---- v4: area admins work offline with sheets ---------------------------------
+ALTER TABLE members ADD COLUMN IF NOT EXISTS assigned_to INT REFERENCES users (id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS sheets (
+    id           TEXT PRIMARY KEY,
+    collector_id INT NOT NULL REFERENCES users (id),
+    month        DATE NOT NULL,
+    member_ids   INT[] NOT NULL,
+    made_by      INT REFERENCES users (id),
+    made_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    imported_at  TIMESTAMPTZ,
+    imported_by  INT REFERENCES users (id),
+    paid_count   INT,
+    paid_amount  INT
+);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS sheet_id TEXT REFERENCES sheets (id);

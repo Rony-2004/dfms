@@ -3,14 +3,20 @@
 Simple monthly fee collection. One website that works on laptops and phones, with data on your Neon (PostgreSQL) database.
 
 ## Who does what
-**Main admin** (5 pages): Home, Members, Areas, Payments, Settings.
-- Add areas. When you add an area you can create its **area admin** login there, then send it on WhatsApp.
-- Add members, take payments, download Excel lists.
-- **Payments → To check**: payments taken by area admins wait here. Confirm them (or reject with a reason).
+**Main admin** (online, signs in): Home, Members, Areas, Area admins, Settle.
+- Add areas and members, change fees, take payments (also advance), edit or cancel payments.
+- **Members**: tick members (or "All") → **Assign** to an area admin.
+- **Area admins**: add a person (name + mobile, no password). Tap **Send sheet** → this month's sheet
+  (a .csv file) for that person → share it on WhatsApp.
+- When the sheet comes back: **Upload sheet** → a check screen shows paid / not paid / problems →
+  **Confirm**. Payments are saved for that month under the area admin's name. A sheet can be uploaded once.
+- **Settle**: when the area admin hands over the cash, mark that month settled.
 
-**Area admin** (on the phone): opens the site and sees only their own area.
-- Tap a member, choose months, tap **Save**, send the receipt on WhatsApp. That's all.
-- "My collections" shows what they took and whether it is confirmed.
+**Area admin** (offline, no sign-in): the **Collector app** at `/collector/`.
+- Open it once with internet and tap Install. After that it works without internet.
+- Open the sheet from WhatsApp → mark each member **Paid** (how many due months) or **Not paid** →
+  **Send back to admin** (shares the finished sheet).
+- Area admins collect only months that are due; advance is taken by the main admin.
 
 Payment rule (same as before): the first new month is "paid", any extra months are "advance".
 Only whole months can be paid. A fee change applies from the current month only.

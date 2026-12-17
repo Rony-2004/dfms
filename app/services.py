@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time as dtime, timedelta
 
-from .db import now_ist, tx
+from .db import IST, now_ist, tx
 from .engine import ExistingAllocation, PaymentEngine, PaymentEngineError, Period
 from .security import hash_password, verify_password
 
@@ -168,6 +170,8 @@ def login(username: str, password: str) -> User:
             raise Problem("Wrong username or password.")
         if not row["active"]:
             raise Problem("This login is turned off. Ask the main admin.")
+        if row["role"] != "ADMIN":
+            raise Problem("Area admins don't sign in here. Use the DFMS Collector app with the sheet from the main admin.")
         _failed.pop(key, None)
         c.execute("UPDATE users SET last_login = now() WHERE id = %s", (row["id"],))
     return get_user(row["id"])
@@ -176,7 +180,8 @@ def login(username: str, password: str) -> User:
 def get_user(user_id: int) -> User | None:
     with tx() as c:
         row = c.execute("""SELECT u.*, ARRAY(SELECT area_id FROM user_areas WHERE user_id = u.id) AS areas
-                           FROM users u WHERE u.id = %s AND u.active AND NOT u.deleted""", (user_id,)).fetchone()
+                           FROM users u WHERE u.id = %s AND u.active AND NOT u.deleted AND u.role = 'ADMIN'""",
+                          (user_id,)).fetchone()
     if not row:
         return None
     return User(row["id"], row["name"], row["username"], row["role"], row["must_change"], list(row["areas"]))
@@ -280,6 +285,7 @@ def save_area(admin: User, data: dict, area_id: int | None = None) -> int:
 
 # ---------------------------------------------------------------- sub admins
 UNSETTLED = "p.status = 'PAID' AND p.settlement_id IS NULL"
+COLLECTOR = "COALESCE(m.assigned_to, (SELECT ua.user_id FROM user_areas ua WHERE ua.area_id = m.area_id))"
 MONTH_OF = "to_char(p.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')"
 
 
@@ -287,53 +293,59 @@ def list_sub_admins(admin: User) -> list[dict]:
     _admin(admin)
     with tx() as c:
         return c.execute(f"""
-            SELECT u.id, u.name, u.mobile, u.username, u.active, u.last_login,
-                   COALESCE((SELECT json_agg(json_build_object('id', a.id, 'name', a.name) ORDER BY a.name)
-                             FROM user_areas ua JOIN areas a ON a.id = ua.area_id WHERE ua.user_id = u.id), '[]') AS areas,
+            SELECT u.id, u.name, u.mobile, u.active,
+                   (SELECT count(*) FROM members m WHERE m.active AND {COLLECTOR} = u.id) AS members,
                    (SELECT COALESCE(sum(p.amount), 0) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle,
                    (SELECT count(*) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle_count,
                    (SELECT max(settled_at) FROM settlements st WHERE st.user_id = u.id) AS last_settled,
                    COALESCE((SELECT json_agg(x ORDER BY x.month) FROM (
                        SELECT {MONTH_OF} AS month, sum(p.amount) AS amount, count(*) AS payments
-                       FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED} GROUP BY 1) x), '[]') AS months
+                       FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED} GROUP BY 1) x), '[]') AS months,
+                   (SELECT row_to_json(x) FROM (SELECT s.id, s.month, s.made_at, s.imported_at, s.paid_count, s.paid_amount,
+                           cardinality(s.member_ids) AS rows FROM sheets s WHERE s.collector_id = u.id
+                           ORDER BY s.made_at DESC LIMIT 1) x) AS last_sheet
             FROM users u WHERE u.role = 'AREA_ADMIN' AND NOT u.deleted
-            ORDER BY to_settle DESC, u.name""").fetchall()
+            ORDER BY u.name""").fetchall()
 
 
-def _set_areas(c, user_id: int, area_ids) -> None:
-    ids = sorted({_int(a, "Area", 1) for a in (area_ids or [])})
-    c.execute("DELETE FROM user_areas WHERE user_id = %s", (user_id,))
-    for area_id in ids:
-        # An area has one sub admin: giving it to this one takes it from anyone else.
-        c.execute("DELETE FROM user_areas WHERE area_id = %s", (area_id,))
-        c.execute("INSERT INTO user_areas (user_id, area_id) VALUES (%s, %s)", (user_id, area_id))
-
-
-def save_sub_admin(admin: User, data: dict, user_id: int | None = None) -> str | None:
-    """Create or change a sub admin. Returns the first password for a new one."""
+def save_sub_admin(admin: User, data: dict, user_id: int | None = None) -> int:
+    """Create or change an area admin. They have no login: they work offline with sheets."""
     _admin(admin)
     name = _need(data.get("name"), "Name")
     mobile = _mobile(data.get("mobile"))
     with tx() as c:
+        if c.execute("""SELECT 1 FROM users WHERE role = 'AREA_ADMIN' AND NOT deleted AND lower(name) = lower(%s)
+                        AND id <> %s""", (name, user_id or 0)).fetchone():
+            raise Problem(f"There is already an area admin called {name}.")
         if user_id:
             if not c.execute("SELECT 1 FROM users WHERE id = %s AND role = 'AREA_ADMIN' AND NOT deleted",
                              (user_id,)).fetchone():
-                raise Problem("Sub admin not found.")
+                raise Problem("Area admin not found.")
             c.execute("UPDATE users SET name = %s, mobile = %s WHERE id = %s", (name, mobile, user_id))
-            _set_areas(c, user_id, data.get("area_ids"))
             log(c, admin, "SUBADMIN_EDITED", name)
-            return None
-        username = _username(data.get("username"))
-        if c.execute("SELECT 1 FROM users WHERE lower(username) = %s", (username,)).fetchone():
-            raise Problem(f"Username '{username}' is already taken.")
-        password = _clean(data.get("password")) or "dfms" + secrets.token_hex(2)
-        _check_password(password)
-        user_id = c.execute("""INSERT INTO users (name, mobile, username, password_hash, role)
-                               VALUES (%s, %s, %s, %s, 'AREA_ADMIN') RETURNING id""",
-                            (name, mobile, username, hash_password(password))).fetchone()["id"]
-        _set_areas(c, user_id, data.get("area_ids"))
-        log(c, admin, "SUBADMIN_ADDED", username)
-        return password
+            return user_id
+        user_id = c.execute("""INSERT INTO users (name, mobile, username, password_hash, role, must_change)
+                               VALUES (%s, %s, %s, %s, 'AREA_ADMIN', FALSE) RETURNING id""",
+                            (name, mobile, "area-" + secrets.token_hex(4),
+                             hash_password(secrets.token_urlsafe(18)))).fetchone()["id"]
+        log(c, admin, "SUBADMIN_ADDED", name)
+        return user_id
+
+
+def assign_members(admin: User, member_ids, user_id) -> int:
+    """Put the ticked members under an area admin (or back to their area's default when user_id is empty)."""
+    _admin(admin)
+    ids = sorted({_int(m, "Member", 1) for m in (member_ids or [])})
+    if not ids:
+        raise Problem("Tick at least one member.")
+    target = _int(user_id, "Area admin") or None
+    with tx() as c:
+        if target and not c.execute("""SELECT 1 FROM users WHERE id = %s AND role = 'AREA_ADMIN' AND active
+                                       AND NOT deleted""", (target,)).fetchone():
+            raise Problem("Choose an area admin.")
+        n = c.execute("UPDATE members SET assigned_to = %s, updated_at = now() WHERE id = ANY(%s)", (target, ids)).rowcount
+        log(c, admin, "ASSIGNED", f"{n} members -> {target}")
+    return n
 
 
 def delete_user(admin: User, user_id: int) -> str:
@@ -353,9 +365,11 @@ def delete_user(admin: User, user_id: int) -> str:
         if unsettled:
             raise Problem(f"{u['name']} still has {money(unsettled)} not settled. Mark it settled first.")
         c.execute("DELETE FROM user_areas WHERE user_id = %s", (user_id,))
+        c.execute("UPDATE members SET assigned_to = NULL WHERE assigned_to = %s", (user_id,))
         used = c.execute("""SELECT 1 FROM payments WHERE collected_by = %s OR checked_by = %s
-                            UNION SELECT 1 FROM settlements WHERE user_id = %s OR settled_by = %s LIMIT 1""",
-                         (user_id, user_id, user_id, user_id)).fetchone()
+                            UNION SELECT 1 FROM settlements WHERE user_id = %s OR settled_by = %s
+                            UNION SELECT 1 FROM sheets WHERE collector_id = %s OR made_by = %s OR imported_by = %s LIMIT 1""",
+                         (user_id,) * 7).fetchone()
         if used:
             c.execute("""UPDATE users SET deleted = TRUE, active = FALSE,
                              username = username || '#deleted' || id WHERE id = %s""", (user_id,))
@@ -416,9 +430,12 @@ def _fee_lookup(c, member: dict):
 
 
 def list_members(user: User, q: str = "", area_id: int | None = None, only_due: bool = False,
-                 include_inactive: bool = False) -> list[dict]:
+                 include_inactive: bool = False, collector_id: int | None = None) -> list[dict]:
     scope, params = user.scope_sql()
     where = scope
+    if collector_id:
+        where += f" AND {COLLECTOR} = %s"
+        params.append(collector_id)
     if q:
         like = f"%{_clean(q)}%"
         where += " AND (m.name ILIKE %s OR m.mobile LIKE %s OR m.member_no ILIKE %s)"
@@ -435,8 +452,10 @@ def list_members(user: User, q: str = "", area_id: int | None = None, only_due: 
                    m.monthly_fee, m.joined_on, m.active, m.notes,
                    (SELECT count(*) FROM payment_months pm WHERE pm.member_id = m.id
                        AND pm.month >= date_trunc('month', m.joined_on) AND pm.month <= %s) AS covered,
-                   (SELECT max(pm.month) FROM payment_months pm WHERE pm.member_id = m.id) AS paid_through
+                   (SELECT max(pm.month) FROM payment_months pm WHERE pm.member_id = m.id) AS paid_through,
+                   col.id AS collector_id, col.name AS collector_name
             FROM members m JOIN areas a ON a.id = m.area_id
+            LEFT JOIN users col ON col.id = {COLLECTOR} AND NOT col.deleted
             WHERE TRUE {where}
             ORDER BY a.name, m.name""", [current, *params]).fetchall()
     out = []
@@ -627,6 +646,8 @@ def _months_paid_for(plan, count: int) -> list[date]:
 
 
 def take_payment(user: User, member_id: int, months: int, mode: str, reference: str = "") -> dict:
+    """The main admin takes a payment directly (also advance)."""
+    _admin(user)
     months = _int(months, "Months", 1)
     mode = _clean(mode).upper() or "CASH"
     if mode not in MODES:
@@ -636,33 +657,209 @@ def take_payment(user: User, member_id: int, months: int, mode: str, reference: 
         raise Problem("Enter the UPI / transaction number for an online payment.")
     with tx() as c:
         m = _member_for_payment(c, user, member_id, lock=True)
-        engine, rows, fee = _engine(c, m)
-        if not user.is_admin:
-            # Area admins collect only what is due (once per month); advance is for the main admin.
-            due = _due_count(m, rows)
-            if not due:
-                raise Problem("Already paid for this month. Only the main admin can take advance.")
-            if months > due:
-                raise Problem(f"Only {due} month{'s' if due > 1 else ''} due. Only the main admin can take advance.")
-        amount = _amount_for(m, rows, fee, months)
-        plan = _plan(engine, amount)
-        now = now_ist()
-        receipt_no = f"R{now:%y}-{_next_number(c, f'receipt-{now.year}'):05d}"
-        text = months_text(_months_paid_for(plan, months))
-        pid = c.execute("""INSERT INTO payments (receipt_no, member_id, amount, mode, reference, months_text,
-                               month_count, collected_by, status)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PAID') RETURNING id""",
-                        (receipt_no, member_id, amount, mode, reference, text, months, user.id)).fetchone()["id"]
-        for item in plan.allocations:
-            d = date(item.year, item.month, 1)
-            if item.action == "CONVERT_ADVANCE_TO_ACTUAL":
-                c.execute("""UPDATE payment_months SET status = 'ALLOCATED', converted_from = payment_id,
-                                 payment_id = %s WHERE member_id = %s AND month = %s""", (pid, member_id, d))
-            else:
-                c.execute("""INSERT INTO payment_months (member_id, month, payment_id, status, fee)
-                             VALUES (%s, %s, %s, %s, %s)""", (member_id, d, pid, item.status, item.monthly_fee))
-        log(c, user, "PAYMENT", f"{receipt_no} {m['name']} {amount}")
+        pid = _record_payment(c, user, m, user.id, months, mode, reference)
     return receipt(user, pid)
+
+
+def _record_payment(c, actor: User, m: dict, collector_id: int, months: int, mode: str, reference: str,
+                    when: datetime | None = None, sheet_id: str | None = None) -> int:
+    engine, rows, fee = _engine(c, m)
+    amount = _amount_for(m, rows, fee, months)
+    plan = _plan(engine, amount)
+    now = now_ist()
+    receipt_no = f"R{now:%y}-{_next_number(c, f'receipt-{now.year}'):05d}"
+    text = months_text(_months_paid_for(plan, months))
+    pid = c.execute("""INSERT INTO payments (receipt_no, member_id, amount, mode, reference, months_text,
+                           month_count, collected_by, status, created_at, sheet_id)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PAID', %s, %s) RETURNING id""",
+                    (receipt_no, m["id"], amount, mode, reference, text, months, collector_id,
+                     when or now, sheet_id)).fetchone()["id"]
+    for item in plan.allocations:
+        d = date(item.year, item.month, 1)
+        if item.action == "CONVERT_ADVANCE_TO_ACTUAL":
+            c.execute("""UPDATE payment_months SET status = 'ALLOCATED', converted_from = payment_id,
+                             payment_id = %s WHERE member_id = %s AND month = %s""", (pid, m["id"], d))
+        else:
+            c.execute("""INSERT INTO payment_months (member_id, month, payment_id, status, fee)
+                         VALUES (%s, %s, %s, %s, %s)""", (m["id"], d, pid, item.status, item.monthly_fee))
+    log(c, actor, "PAYMENT", f"{receipt_no} {m['name']} {amount}" + (f" sheet {sheet_id}" if sheet_id else ""))
+    return pid
+
+
+# -------------------------------------------------------------------- sheets
+SHEET_MARK = "DFMS SHEET"
+SHEET_COLS = ["Member no", "Name", "Father / husband", "Mobile", "Area", "Monthly fee", "Months due", "Amount due",
+              "Paid till", "Status", "Months paid", "Amount paid", "Mode", "Reference", "Date"]
+
+
+def make_sheet(admin: User, user_id: int) -> tuple[str, str]:
+    """This month's sheet for one area admin, as CSV (opens in Excel and in the Collector app)."""
+    _admin(admin)
+    with tx() as c:
+        u = c.execute("SELECT * FROM users WHERE id = %s AND role = 'AREA_ADMIN' AND NOT deleted", (user_id,)).fetchone()
+    if not u:
+        raise Problem("Area admin not found.")
+    if not u["active"]:
+        raise Problem(f"{u['name']} is blocked.")
+    members = list_members(admin, collector_id=user_id)
+    if not members:
+        raise Problem(f"No members are given to {u['name']} yet. Tick members on the Members page and assign them.")
+    month = this_month()
+    sheet_id = secrets.token_hex(4).upper()
+    with tx() as c:
+        c.execute("INSERT INTO sheets (id, collector_id, month, member_ids, made_by) VALUES (%s, %s, %s, %s, %s)",
+                  (sheet_id, user_id, month, [m["id"] for m in members], admin.id))
+        log(c, admin, "SHEET_MADE", f"{sheet_id} {u['name']} {len(members)} members")
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\r\n")
+    w.writerow([SHEET_MARK, "1"])
+    w.writerow(["Sheet ID", sheet_id])
+    w.writerow(["Area admin", u["name"]])
+    w.writerow(["Month", month.strftime("%Y-%m")])
+    w.writerow(["Made on", now_ist().strftime("%d %b %Y %I:%M %p")])
+    w.writerow([])
+    w.writerow(SHEET_COLS)
+    for m in members:
+        w.writerow([m["member_no"], m["name"], m["father_name"], m["mobile"], m["area"], m["monthly_fee"],
+                    m["due_months"], m["due_amount"],
+                    m["paid_through"].strftime("%b %Y") if m["paid_through"] else "", "", "", "", "", "", ""])
+    filename = f"{u['name']} - {month:%b %Y} - sheet {sheet_id}.csv"
+    return filename, "\ufeff" + out.getvalue()
+
+
+def _read_sheet(text: str) -> tuple[str, list[dict]]:
+    rows = list(csv.reader(io.StringIO((text or "").lstrip("\ufeff"))))
+    if not rows or not rows[0] or rows[0][0].strip() != SHEET_MARK:
+        raise Problem("This is not a DFMS sheet. Upload the file the area admin sent back.")
+    info, head_at = {}, None
+    for i, r in enumerate(rows[1:], 1):
+        if r and r[0].strip() == "Member no":
+            head_at = i
+            break
+        if len(r) >= 2:
+            info[r[0].strip()] = r[1].strip()
+    if head_at is None or not info.get("Sheet ID"):
+        raise Problem("The sheet is damaged (its top part was changed).")
+    head = [h.strip() for h in rows[head_at]]
+    out = []
+    for r in rows[head_at + 1:]:
+        if not any(x.strip() for x in r):
+            continue
+        out.append({k: (r[i].strip() if i < len(r) else "") for i, k in enumerate(head)})
+    return info["Sheet ID"].upper(), out
+
+
+def _check_sheet(c, text: str, lock: bool = False) -> tuple[dict, list[dict]]:
+    sheet_id, rows = _read_sheet(text)
+    sheet = c.execute(f"""SELECT s.*, u.name AS collector, u.active AS collector_active, u.deleted AS collector_deleted
+                          FROM sheets s JOIN users u ON u.id = s.collector_id WHERE s.id = %s
+                          {'FOR UPDATE OF s' if lock else ''}""", (sheet_id,)).fetchone()
+    if not sheet:
+        raise Problem(f"Sheet {sheet_id} was not made by this app.")
+    if sheet["imported_at"]:
+        raise Problem(f"This sheet was already uploaded on {sheet['imported_at'].astimezone(IST):%d %b %Y}. "
+                      "Nothing was changed.")
+    if sheet["collector_deleted"]:
+        raise Problem(f"{sheet['collector']} was deleted.")
+    month_start = datetime.combine(sheet["month"], dtime(10, 0), IST)
+    now = now_ist()
+    allowed, seen, out = set(sheet["member_ids"]), set(), []
+    for r in rows:
+        item = {"member_no": r.get("Member no", ""), "name": r.get("Name", ""), "action": "", "note": "",
+                "months": 0, "amount": 0}
+        out.append(item)
+        status = (r.get("Status") or "").upper().replace(" ", "")
+        m = c.execute(f"""SELECT m.*, a.name AS area FROM members m JOIN areas a ON a.id = m.area_id
+                          WHERE m.member_no = %s {'FOR UPDATE OF m' if lock else ''}""", (item["member_no"],)).fetchone()
+        if not m or m["id"] not in allowed:
+            item.update(action="ERROR", note="Not in this sheet")
+            continue
+        item["name"], item["member_id"] = m["name"], m["id"]
+        if m["id"] in seen:
+            item.update(action="ERROR", note="Same member twice")
+            continue
+        seen.add(m["id"])
+        if status in ("", "-"):
+            item.update(action="NOT_MARKED")
+            continue
+        if status in ("UNPAID", "NOTPAID", "NO", "N"):
+            item.update(action="UNPAID")
+            continue
+        if status not in ("PAID", "YES", "Y"):
+            item.update(action="ERROR", note=f"Status '{r.get('Status')}' should be Paid or Unpaid")
+            continue
+        if not m["active"]:
+            item.update(action="SKIP", note="Member is turned off")
+            continue
+        try:
+            months = int(r.get("Months paid") or 1)
+        except ValueError:
+            item.update(action="ERROR", note="Months paid is not a number")
+            continue
+        engine, pm_rows, fee = _engine(c, m)
+        due = _due_count(m, pm_rows)
+        if not due:
+            item.update(action="SKIP", note="Already paid (maybe to the main admin)")
+            continue
+        if months < 1 or months > due:
+            item.update(action="ERROR", note=f"Months paid must be 1 to {due}")
+            continue
+        mode = "ONLINE" if (r.get("Mode") or "").upper().startswith(("ONLINE", "UPI")) else "CASH"
+        when = now
+        try:
+            if r.get("Date"):
+                d = date.fromisoformat(r["Date"][:10])
+                when = datetime.combine(d, now.timetz())
+        except ValueError:
+            pass
+        when = min(max(when, month_start), now)
+        amount = _amount_for(m, pm_rows, fee, months)
+        item.update(action="PAY", months=months, amount=amount, mode=mode, reference=(r.get("Reference") or "")[:80],
+                    when=when, member=m)
+    return sheet, out
+
+
+def _sheet_summary(sheet: dict, rows: list[dict]) -> dict:
+    count = lambda a: sum(1 for r in rows if r["action"] == a)
+    pay = [r for r in rows if r["action"] == "PAY"]
+    return {"sheet": {"id": sheet["id"], "collector": sheet["collector"], "collector_id": sheet["collector_id"],
+                      "month": sheet["month"], "made_at": sheet["made_at"], "rows": len(sheet["member_ids"])},
+            "paid": len(pay), "amount": sum(r["amount"] for r in pay), "unpaid": count("UNPAID"),
+            "not_marked": count("NOT_MARKED"), "skipped": count("SKIP"), "errors": count("ERROR"),
+            "rows": [{k: v for k, v in r.items() if k not in ("member", "when")} for r in rows]}
+
+
+def preview_sheet(admin: User, text: str) -> dict:
+    """What an upload would do. Nothing is saved."""
+    _admin(admin)
+    with tx() as c:
+        sheet, rows = _check_sheet(c, text)
+    return _sheet_summary(sheet, rows)
+
+
+def import_sheet(admin: User, text: str) -> dict:
+    """Save every Paid row of the sheet under the area admin's name. Each sheet can be uploaded once."""
+    _admin(admin)
+    with tx() as c:
+        sheet, rows = _check_sheet(c, text, lock=True)
+        pay = [r for r in rows if r["action"] == "PAY"]
+        for r in pay:
+            _record_payment(c, admin, r["member"], sheet["collector_id"], r["months"], r["mode"], r["reference"],
+                            r["when"], sheet["id"])
+        result = _sheet_summary(sheet, rows)
+        c.execute("""UPDATE sheets SET imported_at = now(), imported_by = %s, paid_count = %s, paid_amount = %s
+                     WHERE id = %s""", (admin.id, result["paid"], result["amount"], sheet["id"]))
+        log(c, admin, "SHEET_UPLOADED", f"{sheet['id']} {sheet['collector']}: {result['paid']} paid {result['amount']}")
+    return result
+
+
+def list_sheets(admin: User) -> list[dict]:
+    _admin(admin)
+    with tx() as c:
+        return c.execute("""SELECT s.id, s.month, s.made_at, s.imported_at, s.paid_count, s.paid_amount,
+                                   cardinality(s.member_ids) AS rows, u.name AS collector, s.collector_id
+                            FROM sheets s JOIN users u ON u.id = s.collector_id
+                            ORDER BY s.made_at DESC LIMIT 40""").fetchall()
 
 
 def receipt(user: User, payment_id: int) -> dict:
@@ -712,7 +909,7 @@ def list_payments(user: User, status: str = "", day_from: str = "", day_to: str 
             FROM payments p JOIN members m ON m.id = p.member_id JOIN areas a ON a.id = m.area_id
             LEFT JOIN users u ON u.id = p.collected_by
             WHERE TRUE {where}
-            ORDER BY p.created_at DESC LIMIT {int(limit)}""", params).fetchall()
+            ORDER BY p.created_at DESC, p.id DESC LIMIT {int(limit)}""", params).fetchall()
 
 
 def reject_payment(admin: User, payment_id: int, reason: str) -> None:

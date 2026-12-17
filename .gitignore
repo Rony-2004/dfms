@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .claude/
 .vercel/
+tools/_demo_*.csv

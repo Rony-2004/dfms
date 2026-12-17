@@ -23,26 +23,35 @@ names = ["Rahim Uddin", "Karim Ali", "Salma Begum", "Farhan Sheikh", "Nasreen Kh
          "Javed Akhtar", "Shabnam Ara", "Irfan Mondal", "Ayesha Siddiqui", "Tariq Hussain"]
 a1 = S.save_area(admin, {"name": "Park Circus"})
 a2 = S.save_area(admin, {"name": "Konnagar"})
-S.save_sub_admin(admin, {"name": "Sabir Khan", "mobile": "9000000001", "username": "sabir", "password": "sabir123", "area_ids": [a1]})
-S.save_sub_admin(admin, {"name": "Nadia Begum", "mobile": "9000000002", "username": "nadia", "password": "nadia123", "area_ids": [a2]})
+sabir_id = S.save_sub_admin(admin, {"name": "Sabir Khan", "mobile": "9000000001"})
+nadia_id = S.save_sub_admin(admin, {"name": "Nadia Begum", "mobile": "9000000002"})
 from datetime import date
 ids = []
 for i, n in enumerate(names):
     ids.append(S.save_member(admin, {"name": n, "mobile": f"98300{i:05d}", "area_id": a1 if i % 3 else a2,
                                      "monthly_fee": random.choice([300, 500]), "joined_on": "2026-09-01",
                                      "father_name": random.choice(["Abdul", "Md. Yusuf", "Kalam", ""])}))
-for mid in ids[:6]:
+for mid in ids[:4]:
     S.take_payment(admin, mid, random.choice([1, 2, 3]), "CASH")
-with tx() as c:  # area admin must not need a password change for the check
-    c.execute("UPDATE users SET must_change = FALSE")
-sabir = S.login("sabir", "sabir123")
-mine = [m["id"] for m in S.list_members(sabir) if m["due_months"]]
-S.take_payment(sabir, mine[0], 2, "CASH"); S.take_payment(sabir, mine[1], 1, "ONLINE", "UPI4471")
-nadia = S.login("nadia", "nadia123")
-S.take_payment(nadia, [m["id"] for m in S.list_members(nadia) if m["due_months"]][0], 1, "CASH")
-with tx() as c:  # one older payment so the month-by-month settle shows two months
-    c.execute("""UPDATE payments SET created_at = created_at - interval '25 days'
-                 WHERE id = (SELECT min(id) FROM payments WHERE collected_by = %s)""", (sabir.id,))
+S.assign_members(admin, [m["id"] for m in S.list_members(admin, area_id=a1)], sabir_id)
+S.assign_members(admin, [m["id"] for m in S.list_members(admin, area_id=a2)][:3], nadia_id)
+# Nadia's sheet came back: two paid, one not paid
+import csv, io
+name, text = S.make_sheet(admin, nadia_id)
+rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff"))))
+head = next(i for i, r in enumerate(rows) if r and r[0] == "Member no")
+cols = rows[head]
+marks = 0
+for r in rows[head + 1:]:
+    if int(r[cols.index("Months due")]) and marks < 2:
+        r[cols.index("Status")], r[cols.index("Months paid")], r[cols.index("Mode")] = "PAID", "1", "CASH"
+        r[cols.index("Date")] = date.today().isoformat()
+        marks += 1
+    elif int(r[cols.index("Months due")]):
+        r[cols.index("Status")] = "UNPAID"
+out = io.StringIO(); csv.writer(out).writerows(rows)
+S.import_sheet(admin, out.getvalue())
+open(ROOT / "tools" / "_demo_sabir_sheet.csv", "w", encoding="utf-8").write(S.make_sheet(admin, sabir_id)[1])
 print("demo ready")
 import uvicorn
 uvicorn.run("app.main:app", host="127.0.0.1", port=8765, log_level="warning")
