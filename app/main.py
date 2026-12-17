@@ -196,19 +196,15 @@ async def pay(request: Request):
 
 @app.get("/api/payments")
 def payments(request: Request, status: str = "", day_from: str = "", day_to: str = "", area: int = 0, q: str = "",
-             mine: int = 0):
+             mine: int = 0, by: int = 0, unsettled: int = 0):
     user = current_user(request)
-    return ok(S.list_payments(user, status, day_from, day_to, area or None, q, user.id if mine else None))
+    who = user.id if mine else (by if user.is_admin and by else None)
+    return ok(S.list_payments(user, status, day_from, day_to, area or None, q, who, unsettled=bool(unsettled)))
 
 
 @app.get("/api/payments/{payment_id}")
 def payment(request: Request, payment_id: int):
     return ok(S.receipt(current_user(request), payment_id))
-
-
-@app.post("/api/payments/confirm")
-async def confirm(request: Request):
-    return ok(S.confirm_payments(current_user(request), (await body(request)).get("ids", [])))
 
 
 @app.post("/api/payments/{payment_id}/reject")
@@ -232,9 +228,35 @@ async def edit_area(request: Request, area_id: int):
     return ok(S.save_area(current_user(request), await body(request), area_id))
 
 
-@app.get("/api/area-admins")
-def area_admins(request: Request):
-    return ok(S.area_admins(current_user(request)))
+@app.get("/api/subadmins")
+def sub_admins(request: Request):
+    return ok(S.list_sub_admins(current_user(request)))
+
+
+@app.post("/api/subadmins")
+async def add_sub_admin(request: Request):
+    return ok({"password": S.save_sub_admin(current_user(request), await body(request))})
+
+
+@app.put("/api/subadmins/{user_id}")
+async def edit_sub_admin(request: Request, user_id: int):
+    S.save_sub_admin(current_user(request), await body(request), user_id)
+    return ok()
+
+
+@app.post("/api/subadmins/{user_id}/settle")
+async def settle(request: Request, user_id: int):
+    return ok(S.settle(current_user(request), user_id, (await body(request)).get("amount", 0)))
+
+
+@app.get("/api/subadmins/{user_id}/settlements")
+def settlements(request: Request, user_id: int):
+    return ok(S.settlements(current_user(request), user_id))
+
+
+@app.delete("/api/users/{user_id}")
+def delete_user(request: Request, user_id: int):
+    return ok({"name": S.delete_user(current_user(request), user_id)})
 
 
 @app.get("/api/admins")
@@ -285,10 +307,11 @@ def export_payments(request: Request, day_from: str = "", day_to: str = "", area
     rows = S.list_payments(current_user(request), status, day_from, day_to, area or None, limit=100000)
     return _csv(f"payments_{date.today()}.csv",
                 ["Receipt", "Date", "Member", "Member no", "Area", "Amount", "Months", "Mode", "Reference",
-                 "Collected by", "Status"],
+                 "Collected by", "Status", "Settled"],
                 [[r["receipt_no"], r["created_at"].astimezone(S.now_ist().tzinfo).strftime("%d-%m-%Y %I:%M %p"),
                   r["member"], r["member_no"], r["area"], r["amount"], r["months_text"], r["mode"], r["reference"],
-                  r["collected_by"] or "", r["status"].title()] for r in rows])
+                  r["collected_by"] or "", "Cancelled" if r["status"] == "REJECTED" else "Paid",
+                  "Yes" if r["settlement_id"] or r["collector_role"] == "ADMIN" else "No"] for r in rows])
 
 
 @app.get("/export/members.csv")

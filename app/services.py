@@ -162,7 +162,7 @@ def login(username: str, password: str) -> User:
     if len(recent) >= MAX_TRIES:
         raise Problem("Too many wrong tries. Wait one minute and try again.")
     with tx() as c:
-        row = c.execute("SELECT * FROM users WHERE lower(username) = %s", (key,)).fetchone()
+        row = c.execute("SELECT * FROM users WHERE lower(username) = %s AND NOT deleted", (key,)).fetchone()
         if not row or not verify_password(password, row["password_hash"]):
             _failed[key] = recent + [time.time()]
             raise Problem("Wrong username or password.")
@@ -176,7 +176,7 @@ def login(username: str, password: str) -> User:
 def get_user(user_id: int) -> User | None:
     with tx() as c:
         row = c.execute("""SELECT u.*, ARRAY(SELECT area_id FROM user_areas WHERE user_id = u.id) AS areas
-                           FROM users u WHERE u.id = %s AND u.active""", (user_id,)).fetchone()
+                           FROM users u WHERE u.id = %s AND u.active AND NOT u.deleted""", (user_id,)).fetchone()
     if not row:
         return None
     return User(row["id"], row["name"], row["username"], row["role"], row["must_change"], list(row["areas"]))
@@ -214,7 +214,7 @@ def list_admins(admin: User) -> list[dict]:
     _admin(admin)
     with tx() as c:
         return c.execute("""SELECT id, name, username, mobile, active, last_login FROM users
-                            WHERE role = 'ADMIN' ORDER BY name""").fetchall()
+                            WHERE role = 'ADMIN' AND NOT deleted ORDER BY name""").fetchall()
 
 
 def add_admin(admin: User, data: dict) -> str:
@@ -261,18 +261,9 @@ def list_areas(user: User) -> list[dict]:
             ORDER BY a.active DESC, a.name""", params).fetchall()
 
 
-def area_admins(admin: User) -> list[dict]:
-    _admin(admin)
-    with tx() as c:
-        return c.execute("""SELECT u.id, u.name, u.username FROM users u
-                            WHERE role = 'AREA_ADMIN' AND active ORDER BY name""").fetchall()
-
-
 def save_area(admin: User, data: dict, area_id: int | None = None) -> int:
-    """Save an area and (optionally) its area admin: an existing one, a new one, or nobody."""
     _admin(admin)
     name = _need(data.get("name"), "Area name")
-    choice = data.get("admin") or {}
     with tx() as c:
         clash = c.execute("SELECT id FROM areas WHERE lower(name) = lower(%s) AND id <> %s",
                           (name, area_id or 0)).fetchone()
@@ -283,28 +274,120 @@ def save_area(admin: User, data: dict, area_id: int | None = None) -> int:
                       (name, bool(data.get("active", True)), area_id))
         else:
             area_id = c.execute("INSERT INTO areas (name) VALUES (%s) RETURNING id", (name,)).fetchone()["id"]
-
-        kind = choice.get("kind", "keep")
-        if kind == "new":
-            username = _username(choice.get("username"))
-            if c.execute("SELECT 1 FROM users WHERE lower(username) = %s", (username,)).fetchone():
-                raise Problem(f"Username '{username}' is already taken.")
-            password = _clean(choice.get("password"))
-            _check_password(password)
-            user_id = c.execute("""INSERT INTO users (name, mobile, username, password_hash, role)
-                                   VALUES (%s, %s, %s, %s, 'AREA_ADMIN') RETURNING id""",
-                                (_need(choice.get("name"), "Area admin name"), _mobile(choice.get("mobile")),
-                                 username, hash_password(password))).fetchone()["id"]
-            c.execute("DELETE FROM user_areas WHERE area_id = %s", (area_id,))
-            c.execute("INSERT INTO user_areas (user_id, area_id) VALUES (%s, %s)", (user_id, area_id))
-        elif kind == "existing":
-            user_id = _int(choice.get("user_id"), "Area admin", 1)
-            c.execute("DELETE FROM user_areas WHERE area_id = %s", (area_id,))
-            c.execute("INSERT INTO user_areas (user_id, area_id) VALUES (%s, %s)", (user_id, area_id))
-        elif kind == "none":
-            c.execute("DELETE FROM user_areas WHERE area_id = %s", (area_id,))
         log(c, admin, "AREA_SAVED", name)
     return area_id
+
+
+# ---------------------------------------------------------------- sub admins
+UNSETTLED = "p.status = 'PAID' AND p.settlement_id IS NULL"
+
+
+def list_sub_admins(admin: User) -> list[dict]:
+    _admin(admin)
+    with tx() as c:
+        return c.execute(f"""
+            SELECT u.id, u.name, u.mobile, u.username, u.active, u.last_login,
+                   COALESCE((SELECT json_agg(json_build_object('id', a.id, 'name', a.name) ORDER BY a.name)
+                             FROM user_areas ua JOIN areas a ON a.id = ua.area_id WHERE ua.user_id = u.id), '[]') AS areas,
+                   (SELECT COALESCE(sum(p.amount), 0) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle,
+                   (SELECT count(*) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle_count,
+                   (SELECT max(settled_at) FROM settlements st WHERE st.user_id = u.id) AS last_settled
+            FROM users u WHERE u.role = 'AREA_ADMIN' AND NOT u.deleted
+            ORDER BY to_settle DESC, u.name""").fetchall()
+
+
+def _set_areas(c, user_id: int, area_ids) -> None:
+    ids = sorted({_int(a, "Area", 1) for a in (area_ids or [])})
+    c.execute("DELETE FROM user_areas WHERE user_id = %s", (user_id,))
+    for area_id in ids:
+        # An area has one sub admin: giving it to this one takes it from anyone else.
+        c.execute("DELETE FROM user_areas WHERE area_id = %s", (area_id,))
+        c.execute("INSERT INTO user_areas (user_id, area_id) VALUES (%s, %s)", (user_id, area_id))
+
+
+def save_sub_admin(admin: User, data: dict, user_id: int | None = None) -> str | None:
+    """Create or change a sub admin. Returns the first password for a new one."""
+    _admin(admin)
+    name = _need(data.get("name"), "Name")
+    mobile = _mobile(data.get("mobile"))
+    with tx() as c:
+        if user_id:
+            if not c.execute("SELECT 1 FROM users WHERE id = %s AND role = 'AREA_ADMIN' AND NOT deleted",
+                             (user_id,)).fetchone():
+                raise Problem("Sub admin not found.")
+            c.execute("UPDATE users SET name = %s, mobile = %s WHERE id = %s", (name, mobile, user_id))
+            _set_areas(c, user_id, data.get("area_ids"))
+            log(c, admin, "SUBADMIN_EDITED", name)
+            return None
+        username = _username(data.get("username"))
+        if c.execute("SELECT 1 FROM users WHERE lower(username) = %s", (username,)).fetchone():
+            raise Problem(f"Username '{username}' is already taken.")
+        password = _clean(data.get("password")) or "dfms" + secrets.token_hex(2)
+        _check_password(password)
+        user_id = c.execute("""INSERT INTO users (name, mobile, username, password_hash, role)
+                               VALUES (%s, %s, %s, %s, 'AREA_ADMIN') RETURNING id""",
+                            (name, mobile, username, hash_password(password))).fetchone()["id"]
+        _set_areas(c, user_id, data.get("area_ids"))
+        log(c, admin, "SUBADMIN_ADDED", username)
+        return password
+
+
+def delete_user(admin: User, user_id: int) -> str:
+    """Remove a login. One that never collected money is erased; otherwise it is hidden but kept on old receipts."""
+    _admin(admin)
+    if user_id == admin.id:
+        raise Problem("You cannot delete your own login.")
+    with tx() as c:
+        u = c.execute("SELECT * FROM users WHERE id = %s AND NOT deleted", (user_id,)).fetchone()
+        if not u:
+            raise Problem("Login not found.")
+        if u["role"] == "ADMIN" and c.execute(
+                "SELECT count(*) AS n FROM users WHERE role = 'ADMIN' AND active AND NOT deleted").fetchone()["n"] <= 1:
+            raise Problem("Keep at least one main admin.")
+        unsettled = c.execute(f"SELECT COALESCE(sum(p.amount), 0) AS t FROM payments p WHERE p.collected_by = %s AND {UNSETTLED}",
+                              (user_id,)).fetchone()["t"]
+        if unsettled:
+            raise Problem(f"{u['name']} still has {money(unsettled)} not settled. Mark it settled first.")
+        c.execute("DELETE FROM user_areas WHERE user_id = %s", (user_id,))
+        used = c.execute("""SELECT 1 FROM payments WHERE collected_by = %s OR checked_by = %s
+                            UNION SELECT 1 FROM settlements WHERE user_id = %s OR settled_by = %s LIMIT 1""",
+                         (user_id, user_id, user_id, user_id)).fetchone()
+        if used:
+            c.execute("""UPDATE users SET deleted = TRUE, active = FALSE,
+                             username = username || '#deleted' || id WHERE id = %s""", (user_id,))
+        else:
+            c.execute("DELETE FROM activity WHERE user_id = %s", (user_id,))
+            c.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        log(c, admin, "USER_DELETED", u["username"])
+        return u["name"]
+
+
+def settle(admin: User, user_id: int, amount: int) -> dict:
+    """Main admin got the cash from a sub admin: mark all their unsettled payments as settled."""
+    _admin(admin)
+    with tx() as c:
+        c.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+        rows = c.execute(f"SELECT p.id, p.amount FROM payments p WHERE p.collected_by = %s AND {UNSETTLED} FOR UPDATE",
+                         (user_id,)).fetchall()
+        total = sum(r["amount"] for r in rows)
+        if not rows:
+            raise Problem("Nothing to settle.")
+        if total != _int(amount, "Amount"):
+            raise Problem(f"The amount changed to {money(total)} (a new payment came in). Check and try again.")
+        sid = c.execute("""INSERT INTO settlements (user_id, amount, payments, settled_by)
+                           VALUES (%s, %s, %s, %s) RETURNING id""", (user_id, total, len(rows), admin.id)).fetchone()["id"]
+        c.execute("UPDATE payments SET settlement_id = %s WHERE id = ANY(%s)", (sid, [r["id"] for r in rows]))
+        log(c, admin, "SETTLED", f"user {user_id}: {total}")
+    return {"amount": total, "payments": len(rows)}
+
+
+def settlements(user: User, user_id: int) -> list[dict]:
+    if not user.is_admin and user.id != user_id:
+        raise Problem("Not allowed.")
+    with tx() as c:
+        return c.execute("""SELECT st.id, st.amount, st.payments, st.settled_at, u.name AS settled_by
+                            FROM settlements st JOIN users u ON u.id = st.settled_by
+                            WHERE st.user_id = %s ORDER BY st.settled_at DESC LIMIT 50""", (user_id,)).fetchall()
 
 
 # ------------------------------------------------------------------- members
@@ -369,7 +452,7 @@ def get_member(user: User, member_id: int) -> dict:
                               FROM payment_months pm JOIN payments p ON p.id = pm.payment_id
                               WHERE pm.member_id = %s ORDER BY pm.month""", (member_id,)).fetchall()
         payments = c.execute("""SELECT p.id, p.receipt_no, p.amount, p.mode, p.reference, p.months_text, p.status,
-                                       p.created_at, p.reject_reason, u.name AS collected_by
+                                       p.created_at, p.reject_reason, p.settlement_id, u.name AS collected_by, u.role AS collector_role
                                 FROM payments p LEFT JOIN users u ON u.id = p.collected_by
                                 WHERE p.member_id = %s ORDER BY p.id DESC LIMIT 24""", (member_id,)).fetchall()
     current = this_month()
@@ -514,12 +597,10 @@ def take_payment(user: User, member_id: int, months: int, mode: str, reference: 
         now = now_ist()
         receipt_no = f"R{now:%y}-{_next_number(c, f'receipt-{now.year}'):05d}"
         text = months_text(_months_paid_for(plan, months))
-        status = "CONFIRMED" if user.is_admin else "PENDING"
         pid = c.execute("""INSERT INTO payments (receipt_no, member_id, amount, mode, reference, months_text,
-                               month_count, collected_by, status, checked_by, checked_at)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                        (receipt_no, member_id, amount, mode, reference, text, months, user.id, status,
-                         user.id if user.is_admin else None, now if user.is_admin else None)).fetchone()["id"]
+                               month_count, collected_by, status)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'PAID') RETURNING id""",
+                        (receipt_no, member_id, amount, mode, reference, text, months, user.id)).fetchone()["id"]
         for item in plan.allocations:
             d = date(item.year, item.month, 1)
             if item.action == "CONVERT_ADVANCE_TO_ACTUAL":
@@ -536,7 +617,7 @@ def receipt(user: User, payment_id: int) -> dict:
     scope, params = user.scope_sql()
     with tx() as c:
         r = c.execute(f"""SELECT p.*, m.name AS member, m.member_no, m.mobile, a.name AS area,
-                                 u.name AS collected_by_name, s.org_name, s.receipt_note
+                                 u.name AS collected_by_name, u.role AS collector_role, s.org_name, s.receipt_note
                           FROM payments p JOIN members m ON m.id = p.member_id JOIN areas a ON a.id = m.area_id
                           LEFT JOIN users u ON u.id = p.collected_by CROSS JOIN settings s
                           WHERE p.id = %s {scope}""", [payment_id, *params]).fetchone()
@@ -546,7 +627,8 @@ def receipt(user: User, payment_id: int) -> dict:
 
 
 def list_payments(user: User, status: str = "", day_from: str = "", day_to: str = "", area_id: int | None = None,
-                  q: str = "", collected_by: int | None = None, limit: int = 500) -> list[dict]:
+                  q: str = "", collected_by: int | None = None, limit: int = 500,
+                  unsettled: bool = False) -> list[dict]:
     scope, params = user.scope_sql()
     where = scope
     if status:
@@ -564,6 +646,8 @@ def list_payments(user: User, status: str = "", day_from: str = "", day_to: str 
     if collected_by:
         where += " AND p.collected_by = %s"
         params.append(collected_by)
+    if unsettled:
+        where += f" AND {UNSETTLED}"
     if q:
         like = f"%{_clean(q)}%"
         where += " AND (m.name ILIKE %s OR p.receipt_no ILIKE %s OR m.mobile LIKE %s)"
@@ -571,36 +655,29 @@ def list_payments(user: User, status: str = "", day_from: str = "", day_to: str 
     with tx() as c:
         return c.execute(f"""
             SELECT p.id, p.receipt_no, p.amount, p.mode, p.reference, p.months_text, p.month_count, p.status,
-                   p.created_at, p.reject_reason, m.id AS member_id, m.name AS member, m.member_no, a.name AS area,
-                   u.name AS collected_by
+                   p.created_at, p.reject_reason, p.settlement_id, m.id AS member_id, m.name AS member, m.member_no,
+                   a.name AS area, u.name AS collected_by, u.role AS collector_role
             FROM payments p JOIN members m ON m.id = p.member_id JOIN areas a ON a.id = m.area_id
             LEFT JOIN users u ON u.id = p.collected_by
             WHERE TRUE {where}
             ORDER BY p.created_at DESC LIMIT {int(limit)}""", params).fetchall()
 
 
-def confirm_payments(admin: User, ids: list[int]) -> int:
-    _admin(admin)
-    with tx() as c:
-        cur = c.execute("""UPDATE payments SET status = 'CONFIRMED', checked_by = %s, checked_at = now()
-                           WHERE id = ANY(%s) AND status = 'PENDING'""", (admin.id, [int(i) for i in ids]))
-        log(c, admin, "CONFIRMED", f"{cur.rowcount} payment(s)")
-        return cur.rowcount
-
-
 def reject_payment(admin: User, payment_id: int, reason: str) -> None:
-    """Cancel a payment and free its months. Only the member's newest payment can be cancelled."""
+    """Cancel a wrong payment and free its months. Only the member's newest, not-yet-settled payment."""
     _admin(admin)
     reason = _need(reason, "Reason")
     with tx() as c:
         p = c.execute("SELECT * FROM payments WHERE id = %s FOR UPDATE", (payment_id,)).fetchone()
         if not p or p["status"] == "REJECTED":
-            raise Problem("Payment not found or already rejected.")
+            raise Problem("Payment not found or already cancelled.")
+        if p["settlement_id"]:
+            raise Problem("This payment is already settled, so it cannot be cancelled.")
         c.execute("SELECT id FROM members WHERE id = %s FOR UPDATE", (p["member_id"],))
         newer = c.execute("""SELECT receipt_no FROM payments WHERE member_id = %s AND id > %s AND status <> 'REJECTED'
                              ORDER BY id DESC LIMIT 1""", (p["member_id"], payment_id)).fetchone()
         if newer:
-            raise Problem(f"This member has a newer payment ({newer['receipt_no']}). Reject that one first.")
+            raise Problem(f"This member has a newer payment ({newer['receipt_no']}). Cancel that one first.")
         c.execute("DELETE FROM payment_months WHERE payment_id = %s AND converted_from IS NULL", (payment_id,))
         c.execute("""UPDATE payment_months SET status = 'ADVANCE', payment_id = converted_from, converted_from = NULL
                      WHERE payment_id = %s""", (payment_id,))
@@ -617,7 +694,8 @@ def summary(user: User) -> dict:
     month_start = "date_trunc('month', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'"
     with tx() as c:
         rows = c.execute(f"""
-            WITH p AS (SELECT p.* FROM payments p JOIN members m ON m.id = p.member_id WHERE TRUE {scope})
+            WITH p AS (SELECT p.*, u.role AS collector_role FROM payments p JOIN members m ON m.id = p.member_id
+                       LEFT JOIN users u ON u.id = p.collected_by WHERE TRUE {scope})
             SELECT 'k' AS kind, NULL AS ym,
                    COALESCE(sum(amount) FILTER (WHERE status <> 'REJECTED'
                        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = {today_ist} {mine}), 0) AS a,
@@ -625,8 +703,10 @@ def summary(user: User) -> dict:
                        AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = {today_ist} {mine}) AS b,
                    COALESCE(sum(amount) FILTER (WHERE status <> 'REJECTED' AND created_at >= {month_start}), 0) AS c,
                    count(*) FILTER (WHERE status <> 'REJECTED' AND created_at >= {month_start}) AS d,
-                   count(*) FILTER (WHERE status = 'PENDING') AS e,
-                   COALESCE(sum(amount) FILTER (WHERE status = 'PENDING'), 0) AS f
+                   count(*) FILTER (WHERE status = 'PAID' AND settlement_id IS NULL
+                       AND collector_role = 'AREA_ADMIN' {mine}) AS e,
+                   COALESCE(sum(amount) FILTER (WHERE status = 'PAID' AND settlement_id IS NULL
+                       AND collector_role = 'AREA_ADMIN' {mine}), 0) AS f
             FROM p
             UNION ALL
             SELECT 's', to_char(date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata'), 'YYYY-MM'), sum(amount),
@@ -647,7 +727,7 @@ def summary(user: User) -> dict:
         "org": org, "today": k["a"], "today_people": k["b"], "month": k["c"], "month_receipts": k["d"],
         "members": len(members), "due_members": len(due), "due_amount": sum(m["due_amount"] for m in due),
         "expected": sum(m["monthly_fee"] for m in members),
-        "pending": k["e"], "pending_amount": k["f"], "chart": chart,
+        "to_settle_count": k["e"], "to_settle": k["f"], "chart": chart,
         "top_due": sorted(due, key=lambda m: -m["due_amount"])[:6],
     }
 

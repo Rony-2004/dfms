@@ -12,6 +12,8 @@ from app import services as S
 init_db()
 with tx() as c:
     c.execute("DROP SCHEMA dfms_demo CASCADE"); c.execute("CREATE SCHEMA dfms_demo")
+import app.db as _db
+_db._ready = False
 init_db()
 S.first_admin("Imran Ahmed", "admin", "admin123")
 admin = S.login("admin", "admin123")
@@ -19,8 +21,10 @@ import random
 random.seed(4)
 names = ["Rahim Uddin", "Karim Ali", "Salma Begum", "Farhan Sheikh", "Nasreen Khatun", "Asif Iqbal", "Rubina Parvin",
          "Javed Akhtar", "Shabnam Ara", "Irfan Mondal", "Ayesha Siddiqui", "Tariq Hussain"]
-a1 = S.save_area(admin, {"name": "Park Circus", "admin": {"kind": "new", "name": "Sabir Khan", "mobile": "9000000001", "username": "sabir", "password": "sabir123"}})
-a2 = S.save_area(admin, {"name": "Konnagar", "admin": {"kind": "none"}})
+a1 = S.save_area(admin, {"name": "Park Circus"})
+a2 = S.save_area(admin, {"name": "Konnagar"})
+S.save_sub_admin(admin, {"name": "Sabir Khan", "mobile": "9000000001", "username": "sabir", "password": "sabir123", "area_ids": [a1]})
+S.save_sub_admin(admin, {"name": "Nadia Begum", "mobile": "9000000002", "username": "nadia", "password": "nadia123", "area_ids": [a2]})
 from datetime import date
 ids = []
 for i, n in enumerate(names):
@@ -34,6 +38,8 @@ with tx() as c:  # area admin must not need a password change for the check
 sabir = S.login("sabir", "sabir123")
 mine = [m["id"] for m in S.list_members(sabir) if m["due_months"]]
 S.take_payment(sabir, mine[0], 2, "CASH"); S.take_payment(sabir, mine[1], 1, "ONLINE", "UPI4471")
+nadia = S.login("nadia", "nadia123")
+S.take_payment(nadia, [m["id"] for m in S.list_members(nadia) if m["due_months"]][0], 1, "CASH")
 print("demo ready")
 import uvicorn
 uvicorn.run("app.main:app", host="127.0.0.1", port=8765, log_level="warning")

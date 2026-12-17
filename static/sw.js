@@ -1,6 +1,6 @@
 /* Makes DFMS installable and lets the app open fast. Data always comes live from the server. */
-const CACHE = "dfms-v2";
-const SHELL = ["/", "/static/style.css?v=2", "/static/app.js?v=2", "/static/icons/icon-192.png", "/manifest.webmanifest"];
+const CACHE = "dfms-v3";
+const SHELL = ["/", "/static/style.css?v=3", "/static/app.js?v=3", "/static/icons/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

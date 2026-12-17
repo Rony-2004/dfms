@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS fee_history (
     PRIMARY KEY (member_id, from_month)
 );
 
+-- Cash a sub admin handed over to the main admin.
+CREATE TABLE IF NOT EXISTS settlements (
+    id          SERIAL PRIMARY KEY,
+    user_id     INT NOT NULL REFERENCES users (id),
+    amount      INT NOT NULL,
+    payments    INT NOT NULL,
+    settled_by  INT NOT NULL REFERENCES users (id),
+    settled_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_settlements_user ON settlements (user_id);
+
 CREATE TABLE IF NOT EXISTS payments (
     id            SERIAL PRIMARY KEY,
     receipt_no    TEXT NOT NULL UNIQUE,
@@ -72,8 +83,9 @@ CREATE TABLE IF NOT EXISTS payments (
     month_count   INT NOT NULL,
     collected_by  INT REFERENCES users (id),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- PENDING: taken by an area admin, waiting for the main admin's check.
-    status        TEXT NOT NULL DEFAULT 'CONFIRMED' CHECK (status IN ('PENDING', 'CONFIRMED', 'REJECTED')),
+    -- PAID counts at once. REJECTED = cancelled by the main admin (months become unpaid again).
+    status        TEXT NOT NULL DEFAULT 'PAID' CHECK (status IN ('PAID', 'REJECTED')),
+    settlement_id INT REFERENCES settlements (id),
     checked_by    INT REFERENCES users (id),
     checked_at    TIMESTAMPTZ,
     reject_reason TEXT NOT NULL DEFAULT ''
@@ -106,3 +118,18 @@ CREATE TABLE IF NOT EXISTS activity (
     action   TEXT NOT NULL,
     detail   TEXT NOT NULL DEFAULT ''
 );
+
+-- ---- upgrades for databases made by older versions --------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS settlement_id INT REFERENCES settlements (id);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payments_status_check'
+               AND pg_get_constraintdef(oid) LIKE '%PENDING%') THEN
+        ALTER TABLE payments DROP CONSTRAINT payments_status_check;
+        UPDATE payments SET status = 'PAID' WHERE status <> 'REJECTED';
+        ALTER TABLE payments ADD CONSTRAINT payments_status_check CHECK (status IN ('PAID', 'REJECTED'));
+        ALTER TABLE payments ALTER COLUMN status SET DEFAULT 'PAID';
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS ix_payments_unsettled ON payments (collected_by) WHERE settlement_id IS NULL;
