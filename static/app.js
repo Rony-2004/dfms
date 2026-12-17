@@ -623,6 +623,7 @@ function loginShare(name, username, password, mobile) {
 }
 
 // ---- sub admins
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const areaChips = areas => areas.length ? areas.map(a => a.name).join(", ") : "No area given";
 
 async function SubAdmins() {
@@ -719,7 +720,7 @@ function settleTab(subs, total) {
         h("div", { class: "grow" }, h("b", null, u.name), h("div", { class: "small muted" }, areaChips(u.areas))),
         h("div", { style: "text-align:right" },
           h("div", { class: "money", style: "font-size:20px" + (u.to_settle ? "" : ";color:var(--good)") }, money(u.to_settle)),
-          h("div", { class: "small muted" }, u.to_settle ? `${u.to_settle_count} payments` :
+          h("div", { class: "small muted" }, u.to_settle ? plural(u.to_settle_count, "payment") :
             u.last_settled ? "Settled " + istDate(u.last_settled) : "Nothing collected"))),
       h("div", { class: "row", style: "margin-top:12px" },
         h("button", { class: "btn ghost grow", onclick: () => subAdminMoney(u) }, "See details"),
@@ -730,7 +731,7 @@ function confirmSettle(u) {
   const err = errorBox();
   const btn = h("button", { class: "btn primary big" }, `Yes, I got ${money(u.to_settle)}`);
   const s = sheet("Mark as settled?", u.name,
-    h("div", { class: "total" }, h("div", { class: "money" }, money(u.to_settle)), h("div", { class: "small muted" }, `${u.to_settle_count} payments · ${areaChips(u.areas)}`)),
+    h("div", { class: "total" }, h("div", { class: "money" }, money(u.to_settle)), h("div", { class: "small muted" }, `${plural(u.to_settle_count, "payment")} · ${areaChips(u.areas)}`)),
     h("p", { class: "muted" }, `Did ${u.name.split(" ")[0]} give you this cash? After this, these payments show as Settled.`),
     err, btn, h("button", { class: "btn ghost big", style: "margin-top:8px", onclick: () => s.close() }, "Not yet"));
   btn.onclick = busy(btn, err, async () => {
@@ -750,7 +751,7 @@ async function subAdminMoney(u) {
     h("div", { class: "group-title" }, "Settled before"),
     done.length ? h("div", { class: "list", style: "box-shadow:none;border:1px solid var(--line)" }, done.map(st => h("div", { class: "item", style: "cursor:default" },
       h("div", { class: "grow" }, h("div", { class: "t" }, istDate(st.settled_at) + ", " + istTime(st.settled_at)),
-        h("div", { class: "s" }, `${st.payments} payments · by ${st.settled_by}`)),
+        h("div", { class: "s" }, `${plural(st.payments, "payment")} · by ${st.settled_by}`)),
       h("div", { class: "money" }, money(st.amount)))))
       : h("p", { class: "muted" }, "No settlements yet.")));
 }
