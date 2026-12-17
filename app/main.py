@@ -13,7 +13,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import services as S
@@ -31,6 +32,7 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="DFMS Online", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(GZipMiddleware, minimum_size=800)  # member lists shrink ~10x
 
 
 # ------------------------------------------------------------------ sessions
@@ -328,23 +330,27 @@ def export_members(request: Request, area: int = 0):
 
 
 # ---------------------------------------------------------------- the app
-STATIC = ROOT / "static"
+# On Vercel the files in public/ are served by its fast file network (CDN) before reaching Python;
+# these routes only matter when running on a laptop.
+PUBLIC = ROOT / "public"
 
 
 @app.get("/sw.js")
 def service_worker():
-    return FileResponse(STATIC / "sw.js", media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache"})
+    return FileResponse(PUBLIC / "sw.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/manifest.webmanifest")
 def manifest():
-    return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+    return FileResponse(PUBLIC / "manifest.webmanifest", media_type="application/manifest+json")
 
 
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/static", StaticFiles(directory=PUBLIC / "static", check_dir=False), name="static")
 
 
 @app.get("/{path:path}")
 def spa(path: str):
-    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    page = PUBLIC / "index.html"
+    if page.exists():
+        return FileResponse(page, headers={"Cache-Control": "no-cache"})
+    return RedirectResponse("/")

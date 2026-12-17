@@ -71,6 +71,7 @@ pool = ConnectionPool(DATABASE_URL, min_size=1, max_size=3 if ON_VERCEL else 6, 
                       kwargs={"row_factory": dict_row, "connect_timeout": 20, **_hostaddr(DATABASE_URL)},
                       max_idle=240, configure=_configure,  # Neon closes idle links after ~5 min
                       check=ConnectionPool.check_connection if ON_VERCEL else None)
+SCHEMA_VERSION = "3"  # bump whenever schema.sql changes
 _ready = False
 _ready_lock = threading.Lock()
 
@@ -84,10 +85,17 @@ def init_db() -> None:
         if pool.closed:
             pool.open(wait=True)
             atexit.register(pool.close)
-        sql = (ROOT / "app" / "schema.sql").read_text(encoding="utf-8")
         with pool.connection() as conn, conn.transaction():
-            conn.execute(sql)
+            # Fast path (one tiny query): tables are already at this version.
+            if conn.execute("SELECT to_regclass('app_meta') AS t").fetchone()["t"]:
+                row = conn.execute("SELECT value FROM app_meta WHERE key = 'schema'").fetchone()
+                if row and row["value"] == SCHEMA_VERSION:
+                    _ready = True
+                    return
+            conn.execute((ROOT / "app" / "schema.sql").read_text(encoding="utf-8"))
             conn.execute("INSERT INTO settings (id) VALUES (1) ON CONFLICT DO NOTHING")
+            conn.execute("""INSERT INTO app_meta (key, value) VALUES ('schema', %s)
+                            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""", (SCHEMA_VERSION,))
         _ready = True
 
 

@@ -42,7 +42,7 @@ The server region is set to Cleveland (`cle1`), next to the Neon database in us-
 
 ## Files
 - `app/` server (FastAPI). `app/services.py` holds all the rules. `app/schema.sql` the tables.
-- `static/` the screens (`app.js`, `style.css`), app icon and install files.
+- `public/` the screens (`app.js`, `style.css`), app icon and install files.
 - `.env` private settings: `DATABASE_URL`, `SECRET_KEY`. Never share it.
 - `tools/import_old.py` copied data from the old desktop app (already done).
 - `tests/test_app.py` full test on a throwaway copy inside Neon: `python tests/test_app.py`.

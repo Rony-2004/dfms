@@ -48,7 +48,18 @@ const ICON = {
 const icon = (name, size = 22) =>
   h("span", { html: `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICON[name]}</svg>` }).firstChild;
 
+// Recently loaded data is reused for a short time, so switching tabs is instant.
+// Any change (save, settle, delete…) clears it, so screens never show stale results after an action.
+const cache = new Map();
+const CACHE_MS = 20000;
+
 async function api(method, url, data) {
+  if (method === "GET") {
+    const hit = cache.get(url);
+    if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
+  } else {
+    cache.clear();
+  }
   let resp;
   try {
     resp = await fetch(url, {
@@ -66,6 +77,7 @@ async function api(method, url, data) {
     throw new Error(out.error);
   }
   if (!out.ok) throw new Error(out.error || "Something went wrong.");
+  if (method === "GET") cache.set(url, { at: Date.now(), data: out.data });
   return out.data;
 }
 const GET = url => api("GET", url);
@@ -146,7 +158,8 @@ const root = $("#root");
 
 const ADMIN_NAV = [["home", "Home", "home"], ["members", "Members", "users"], ["areas", "Areas", "map"],
                    ["subadmins", "Area admins", "person"], ["settle", "Settle", "cash"]];
-const AREA_NAV = [["collect", "Collect", "cash"], ["history", "My collections", "list"], ["settings", "Me", "person"]];
+const AREA_NAV = [["collect", "Collect", "cash"], ["members", "Members", "users"], ["history", "My collections", "list"],
+                  ["settings", "Me", "person"]];
 
 function nav() { return me.is_admin ? ADMIN_NAV : AREA_NAV; }
 function page() {
@@ -161,22 +174,29 @@ function shell(content) {
   const link = ([key, text, ic], cls) => h("a", { href: "#/" + key, class: key === current ? "on" : "" }, icon(ic), h("span", null, text));
   root.replaceChildren(h("div", { class: "app" },
     h("nav", { class: "side" },
-      h("div", { class: "logo" }, me.org || "DFMS", h("small", null, me.is_admin ? "Main admin" : "Area admin")),
+      h("div", { class: "logo" }, h("div", null, me.org || "DFMS", h("small", null, me.is_admin ? "Main admin" : "Area admin"))),
       nav().map(n => link(n)),
       me.is_admin ? h("div", { style: "margin-top:auto" }, link(["settings", "Settings", "gear"])) : null,
       h("div", { class: "who", style: me.is_admin ? "margin-top:0" : "" }, me.name)),
-    h("main", { class: "main" }, content),
+    h("main", { class: "main" },
+      h("header", { class: "appbar" }, h("div", { class: "badge" }, "₹"),
+        h("div", { class: "grow" }, h("b", null, me.org || "DFMS"),
+          h("div", { class: "small muted", style: "line-height:1.1" }, me.is_admin ? "Main admin" : "Area admin")),
+        h("a", { class: "me", href: "#/settings", title: "Settings" }, initials(me.name))),
+      content),
     h("nav", { class: "bottom" }, nav().map(n => link(n)))));
 }
 
 async function render() {
   const current = page();
-  const box = h("div", null, spinner());
+  const box = h("div");
   shell(box);
+  const slow = setTimeout(() => { if (!box.firstChild) box.append(spinner()); }, 150);
   const pages = { home: Home, members: Members, areas: Areas, subadmins: SubAdmins, settle: Settle, settings: Settings,
                   collect: Collect, history: History };
   try { box.replaceChildren(await pages[current]()); }
   catch (e) { box.replaceChildren(h("div", { class: "error" }, e.message)); }
+  finally { clearTimeout(slow); }
 }
 const refresh = () => render();
 
@@ -191,6 +211,10 @@ async function start() {
   if (!me) return showLogin();
   if (me.must_change) return showChangePassword(true);
   render();
+  // Warm up the other screens in the background.
+  const warm = me.is_admin ? ["/api/summary", "/api/members?all=1", "/api/areas", "/api/subadmins"]
+                           : ["/api/summary", "/api/members", "/api/members?all=1", "/api/areas"];
+  setTimeout(() => warm.forEach(u => GET(u).catch(() => {})), 400);
 }
 
 /** The big two-part sign-in layout: a colourful story panel + the form. */
@@ -415,8 +439,8 @@ async function Collect() {
     list.replaceChildren(...(rows.length ? rows.map(m => h("div", { class: "item", onclick: () => paySheet(m.id, refresh) },
       h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
-        h("div", { class: "s" }, [m.father_name, m.mobile, m.area].filter(Boolean).join(" · "))),
-      duePill(m), tickBtn(m))) : [h("div", { class: "empty" }, filter === "due" && !q ? "Everyone has paid. 🎉" : "No one found.")]));
+        h("div", { class: "s" }, [m.father_name, m.mobile, m.area].filter(Boolean).join(" · ")), h("div", { class: "narrow-only", style: "margin-top:4px" }, duePill(m))),
+      h("span", { class: "wide-only" }, duePill(m)), tickBtn(m))) : [h("div", { class: "empty" }, filter === "due" && !q ? "Everyone has paid. 🎉" : "No one found.")]));
   };
   const search = input({ placeholder: "Search name or mobile", type: "search", oninput: e => { q = e.target.value; draw(); } });
   draw();
@@ -468,15 +492,15 @@ async function Home() {
       h("div", { class: "muted" }, new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", timeZone: "Asia/Kolkata" }))),
       h("a", { class: "btn ghost small", href: "#/settings" }, icon("gear", 16), "Settings")),
     h("div", { class: "stats" },
-      h("div", { class: "stat hero" }, h("div", { class: "label" }, "Today"), h("div", { class: "value" }, money(s.today)),
+      h("div", { class: "stat hero" }, h("div", { class: "label" }, h("span", { class: "s-ico" }, icon("cash")), "Today"), h("div", { class: "value" }, money(s.today)),
         h("div", { class: "sub" }, `${s.today_people} people paid`)),
-      h("div", { class: "stat" }, h("div", { class: "label" }, "This month"), h("div", { class: "value" }, money(s.month)),
+      h("div", { class: "stat" }, h("div", { class: "label" }, h("span", { class: "s-ico" }, icon("list")), "This month"), h("div", { class: "value" }, money(s.month)),
         h("div", { class: "sub" }, `${s.month_receipts} payments · expected ${money(s.expected)}`)),
       h("div", { class: "stat click" + (s.to_settle ? " alert" : ""), onclick: () => go("settle") },
-        h("div", { class: "label" }, "With area admins (not settled)"), h("div", { class: "value" }, money(s.to_settle)),
+        h("div", { class: "label" }, h("span", { class: "s-ico" }, icon("person")), "With area admins"), h("div", { class: "value" }, money(s.to_settle)),
         h("div", { class: "sub" }, s.to_settle ? `${s.to_settle_count} payments · tap to settle` : "All settled ✓")),
       h("div", { class: "stat click", onclick: () => { sessionStorage.memberFilter = "due"; go("members"); } },
-        h("div", { class: "label" }, "Not paid yet"), h("div", { class: "value" }, s.due_members),
+        h("div", { class: "label" }, h("span", { class: "s-ico" }, icon("users")), "Not paid yet"), h("div", { class: "value" }, s.due_members),
         h("div", { class: "sub" }, `of ${s.members} members · ${money(s.due_amount)} due`))),
     h("div", { class: "card" }, h("h2", null, "Last 6 months"),
       h("div", { class: "bars" }, s.chart.map((c, i) => h("div", { class: "b" + (i === s.chart.length - 1 ? " now" : "") },
@@ -505,21 +529,23 @@ async function Members() {
     list.replaceChildren(...(rows.length ? rows.map(m => h("div", { class: "item", onclick: () => memberSheet(m.id) },
       h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
-        h("div", { class: "s" }, [m.area, m.mobile, money(m.monthly_fee) + "/mo"].filter(Boolean).join(" · "))),
-      duePill(m), tickBtn(m))) : [h("div", { class: "empty" }, members.length ? "No one found." : "No members yet. Tap “Add member”.")]));
+        h("div", { class: "s" }, [m.area, m.mobile, money(m.monthly_fee) + "/mo"].filter(Boolean).join(" · ")), h("div", { class: "narrow-only", style: "margin-top:4px" }, duePill(m))),
+      h("span", { class: "wide-only" }, duePill(m)), tickBtn(m))) : [h("div", { class: "empty" }, members.length ? "No one found." : me.is_admin ? "No members yet. Tap “Add member”." : "No members in your areas yet.")]));
   };
   draw();
   return h("div", null,
     h("div", { class: "top" }, h("h1", { class: "grow" }, "Members"),
       h("a", { class: "btn ghost small", href: "/export/members.csv" }, icon("down", 16), "Excel"),
-      h("button", { class: "btn primary", onclick: () => memberForm(null, areas) }, icon("plus", 18), "Add member")),
+      me.is_admin ? h("button", { class: "btn primary", onclick: () => memberForm(null, areas) }, icon("plus", 18), "Add member") : null),
+    me.is_admin ? null : h("p", { class: "muted small", style: "margin-top:-8px" },
+      `Members of your area${areas.length === 1 ? "" : "s"}: ${areas.map(a => a.name).join(", ") || "none yet"}. Only the main admin can add or change members.`),
     h("div", { class: "row wrap", style: "margin-bottom:12px" },
       h("div", { class: "search", style: "min-width:200px" }, icon("search", 18),
         input({ type: "search", placeholder: "Search name, mobile or number", oninput: e => { q = e.target.value; draw(); } })),
       h("select", { class: "input", style: "width:auto", onchange: e => { area = e.target.value; draw(); } },
         h("option", { value: "" }, "All areas"), areas.map(a => h("option", { value: a.id }, a.name)))),
     h("div", { class: "row wrap", style: "margin-bottom:12px" },
-      seg([["active", "All"], ["due", "Not paid"], ["off", "Turned off"]], filter, v => { filter = v; draw(); }), count),
+      seg([["active", "All"], ["due", "Not paid"], ...(me.is_admin ? [["off", "Turned off"]] : [])], filter, v => { filter = v; draw(); }), count),
     list);
 }
 
@@ -541,10 +567,11 @@ async function memberSheet(id) {
     h("div", { class: "group-title" }, "Payments"),
     m.payments.length ? h("div", { class: "list", style: "box-shadow:none;border:1px solid var(--line)" },
       m.payments.map(p => h("div", { class: "item", onclick: () => openReceipt(p.id, () => { s.close(); refresh(); }) },
-        h("div", { class: "grow" }, h("div", { class: "t" }, p.months_text), h("div", { class: "s" }, `${istDate(p.created_at)} · ${p.receipt_no}`)),
+        h("div", { class: "grow" }, h("div", { class: "t" }, p.months_text),
+          h("div", { class: "s" }, `${istDate(p.created_at)} · by ${p.collected_by || "—"}${p.collector_role === "ADMIN" ? " (main admin)" : ""}`)),
         h("div", { style: "text-align:right" }, h("div", { class: "money" }, money(p.amount)), payPill(p)))))
       : h("p", { class: "muted" }, "No payments yet."),
-    h("div", { class: "row", style: "margin-top:14px" },
+    !me.is_admin ? null : h("div", { class: "row", style: "margin-top:14px" },
       h("button", { class: "btn grow", onclick: async () => { s.close(); memberForm(m, await GET("/api/areas")); } }, "Edit"),
       h("button", { class: "btn ghost grow", onclick: async () => {
         await POST(`/api/members/${m.id}/active`, { active: !m.active });

@@ -1,5 +1,10 @@
 -- DFMS Online: PostgreSQL (Neon) schema. Safe to run again: only creates what is missing.
 
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     id            INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     org_name      TEXT NOT NULL DEFAULT 'DF Management System',
@@ -124,7 +129,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALS
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS settlement_id INT REFERENCES settlements (id);
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'payments_status_check'
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'payments'::regclass AND conname = 'payments_status_check'
                AND pg_get_constraintdef(oid) LIKE '%PENDING%') THEN
         ALTER TABLE payments DROP CONSTRAINT payments_status_check;
         UPDATE payments SET status = 'PAID' WHERE status <> 'REJECTED';
