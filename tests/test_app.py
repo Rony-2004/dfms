@@ -92,6 +92,8 @@ def run():
         p2 = check(web.post("/api/payments", json={"member_id": m1, "months": 1, "mode": "ONLINE", "reference": "UTR1"}))
         assert p1["status"] == "PAID" and p2["amount"] == 300
         assert check(web.get(f"/api/members/{m1}"))["due_months"] == 0, "paid at once"
+        assert "main admin can take advance" in check(web.post("/api/payments", json={"member_id": m1, "months": 1}), ok=False)
+        assert "main admin" in check(web.put(f"/api/payments/{p1['id']}", json={"mode": "CASH"}), ok=False)
         s = check(web.get("/api/summary"))
         assert s["today"] == 600 and s["to_settle"] == 600, s
         assert "main admin" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 600}), ok=False)
@@ -102,6 +104,9 @@ def run():
         s = check(web.get("/api/summary"))
         assert s["to_settle"] == 600 and s["to_settle_count"] == 2 and s["month"] == 1200
         assert "newer payment" in check(web.post(f"/api/payments/{p1['id']}/reject", json={"reason": "x"}), ok=False)
+        e = check(web.put(f"/api/payments/{p2['id']}", json={"mode": "ONLINE", "reference": "UTR9"}))
+        assert e["reference"] == "UTR9"
+        assert "future" in check(web.put(f"/api/payments/{p2['id']}", json={"mode": "CASH", "paid_on": "2999-01-01"}), ok=False)
         check(web.post(f"/api/payments/{p2['id']}/reject", json={"reason": "Wrong UTR"}))
         assert check(web.get(f"/api/members/{m1}"))["due_months"] == 1
         assert check(web.get("/api/subadmins"))[0]["to_settle"] == 300

@@ -209,6 +209,11 @@ def payment(request: Request, payment_id: int):
     return ok(S.receipt(current_user(request), payment_id))
 
 
+@app.put("/api/payments/{payment_id}")
+async def edit_payment(request: Request, payment_id: int):
+    return ok(S.edit_payment(current_user(request), payment_id, await body(request)))
+
+
 @app.post("/api/payments/{payment_id}/reject")
 async def reject(request: Request, payment_id: int):
     S.reject_payment(current_user(request), payment_id, (await body(request)).get("reason", ""))

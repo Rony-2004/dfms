@@ -577,6 +577,41 @@ def quote(user: User, member_id: int, months: int) -> dict:
     return {"months": months, "amount": amount, "text": months_text(_months_paid_for(plan, months))}
 
 
+def _due_count(member: dict, rows: list[dict]) -> int:
+    """Months from joining up to this month that no payment covers yet."""
+    covered = {r["month"] for r in rows}
+    start, current = member["joined_on"].replace(day=1), this_month()
+    return sum(1 for k in range(month_key(start), month_key(current) + 1) if key_month(k) not in covered)
+
+
+def edit_payment(admin: User, payment_id: int, data: dict) -> dict:
+    """Main admin fixes a payment's details: cash/online, transaction number, or the date it was received."""
+    _admin(admin)
+    mode = _clean(data.get("mode")).upper() or "CASH"
+    if mode not in MODES:
+        raise Problem("Choose Cash or Online.")
+    reference = _clean(data.get("reference"))
+    if mode == "ONLINE" and not reference:
+        raise Problem("Enter the UPI / transaction number for an online payment.")
+    paid_on = _date(data["paid_on"]) if data.get("paid_on") else None
+    if paid_on and paid_on > now_ist().date():
+        raise Problem("The date cannot be in the future.")
+    with tx() as c:
+        p = c.execute("""SELECT *, (created_at AT TIME ZONE 'Asia/Kolkata')::date AS day
+                         FROM payments WHERE id = %s FOR UPDATE""", (payment_id,)).fetchone()
+        if not p or p["status"] == "REJECTED":
+            raise Problem("Payment not found or cancelled.")
+        if paid_on and paid_on != p["day"]:
+            if p["settlement_id"]:
+                raise Problem("This payment is already settled, so its date cannot change.")
+            c.execute("""UPDATE payments SET created_at = ((%s::date + (created_at AT TIME ZONE 'Asia/Kolkata')::time)
+                             AT TIME ZONE 'Asia/Kolkata') WHERE id = %s""", (paid_on, payment_id))
+        c.execute("UPDATE payments SET mode = %s, reference = %s WHERE id = %s",
+                  (mode, reference if mode == "ONLINE" else "", payment_id))
+        log(c, admin, "PAYMENT_EDITED", f"{p['receipt_no']}: {mode} {reference} {paid_on or ''}".strip())
+    return receipt(admin, payment_id)
+
+
 def _plan(engine: PaymentEngine, amount: int):
     try:
         return engine.build_plan(amount)
@@ -602,6 +637,13 @@ def take_payment(user: User, member_id: int, months: int, mode: str, reference: 
     with tx() as c:
         m = _member_for_payment(c, user, member_id, lock=True)
         engine, rows, fee = _engine(c, m)
+        if not user.is_admin:
+            # Area admins collect only what is due (once per month); advance is for the main admin.
+            due = _due_count(m, rows)
+            if not due:
+                raise Problem("Already paid for this month. Only the main admin can take advance.")
+            if months > due:
+                raise Problem(f"Only {due} month{'s' if due > 1 else ''} due. Only the main admin can take advance.")
         amount = _amount_for(m, rows, fee, months)
         plan = _plan(engine, amount)
         now = now_ist()
@@ -666,7 +708,7 @@ def list_payments(user: User, status: str = "", day_from: str = "", day_to: str 
         return c.execute(f"""
             SELECT p.id, p.receipt_no, p.amount, p.mode, p.reference, p.months_text, p.month_count, p.status,
                    p.created_at, p.reject_reason, p.settlement_id, m.id AS member_id, m.name AS member, m.member_no,
-                   a.name AS area, u.name AS collected_by, u.role AS collector_role
+                   a.name AS area, u.name AS collected_by, u.role AS collector_role, p.collected_by AS collector_id
             FROM payments p JOIN members m ON m.id = p.member_id JOIN areas a ON a.id = m.area_id
             LEFT JOIN users u ON u.id = p.collected_by
             WHERE TRUE {where}
