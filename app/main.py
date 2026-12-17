@@ -246,7 +246,8 @@ async def edit_sub_admin(request: Request, user_id: int):
 
 @app.post("/api/subadmins/{user_id}/settle")
 async def settle(request: Request, user_id: int):
-    return ok(S.settle(current_user(request), user_id, (await body(request)).get("amount", 0)))
+    d = await body(request)
+    return ok(S.settle(current_user(request), user_id, d.get("amount", 0), d.get("month", "")))
 
 
 @app.get("/api/subadmins/{user_id}/settlements")

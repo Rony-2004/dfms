@@ -107,7 +107,13 @@ def run():
         assert check(web.get("/api/subadmins"))[0]["to_settle"] == 300
         assert "still has" in check(web.delete(f"/api/users/{sabir_id}"), ok=False)
         assert "changed" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 600}), ok=False)
-        assert check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 300})) == {"amount": 300, "payments": 1}
+        ym = __import__("datetime").datetime.now(__import__("app.db", fromlist=["IST"]).IST).strftime("%Y-%m")
+        months = check(web.get("/api/subadmins"))[0]["months"]
+        assert months == [{"month": ym, "amount": 300, "payments": 1}], months
+        assert "Wrong month" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 300, "month": "x"}), ok=False)
+        assert "Nothing" in check(web.post(f"/api/subadmins/{sabir_id}/settle", json={"amount": 300, "month": "2001-01"}), ok=False)
+        assert check(web.post(f"/api/subadmins/{sabir_id}/settle",
+                              json={"amount": 300, "month": ym})) == {"amount": 300, "payments": 1}
         assert check(web.get("/api/subadmins"))[0]["to_settle"] == 0
         assert len(check(web.get(f"/api/subadmins/{sabir_id}/settlements"))) == 1
         assert "settled" in check(web.post(f"/api/payments/{p1['id']}/reject", json={"reason": "x"}), ok=False)

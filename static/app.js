@@ -110,6 +110,8 @@ function busy(btn, errBox, fn) {
   };
 }
 
+/** Replace an element's content, skipping empty (null/false) parts. */
+const fill = (el, ...kids) => el.replaceChildren(...h("div", null, ...kids).childNodes);
 const field = (label, input) => h("label", { class: "f" }, h("span", null, label), input);
 const input = (attrs) => h("input", { class: "input", ...attrs });
 const errorBox = () => h("div", { class: "error hidden" });
@@ -133,7 +135,7 @@ function duePill(m) {
   if (m.paid_through) return h("span", { class: "pill ok" }, "Paid till " + monthName(m.paid_through));
   return h("span", { class: "pill ok" }, "Up to date");
 }
-/** Paid by a sub admin stays "Not settled" until the main admin marks the cash as received. */
+/** Paid by an area admin stays "Not settled" until the main admin marks the cash as received. */
 const isSettled = p => !!p.settlement_id || p.collector_role === "ADMIN";
 const payState = p => p.status === "REJECTED" ? ["bad", "Cancelled"] : isSettled(p) ? ["ok", "Settled"] : ["wait", "Not settled"];
 const payPill = p => { const [c, t] = payState(p); return h("span", { class: "pill " + c }, t); };
@@ -143,7 +145,7 @@ let me = null;
 const root = $("#root");
 
 const ADMIN_NAV = [["home", "Home", "home"], ["members", "Members", "users"], ["areas", "Areas", "map"],
-                   ["subadmins", "Sub admins", "person"], ["settle", "Settle", "cash"]];
+                   ["subadmins", "Area admins", "person"], ["settle", "Settle", "cash"]];
 const AREA_NAV = [["collect", "Collect", "cash"], ["history", "My collections", "list"], ["settings", "Me", "person"]];
 
 function nav() { return me.is_admin ? ADMIN_NAV : AREA_NAV; }
@@ -159,7 +161,7 @@ function shell(content) {
   const link = ([key, text, ic], cls) => h("a", { href: "#/" + key, class: key === current ? "on" : "" }, icon(ic), h("span", null, text));
   root.replaceChildren(h("div", { class: "app" },
     h("nav", { class: "side" },
-      h("div", { class: "logo" }, me.org || "DFMS", h("small", null, me.is_admin ? "Main admin" : "Sub admin")),
+      h("div", { class: "logo" }, me.org || "DFMS", h("small", null, me.is_admin ? "Main admin" : "Area admin")),
       nav().map(n => link(n)),
       me.is_admin ? h("div", { style: "margin-top:auto" }, link(["settings", "Settings", "gear"])) : null,
       h("div", { class: "who", style: me.is_admin ? "margin-top:0" : "" }, me.name)),
@@ -331,7 +333,7 @@ async function paySheet(memberId, after) {
     after && after();
   });
 
-  body.replaceChildren(
+  fill(body, 
     h("div", { class: "head" },
       h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("h2", { style: "margin:0" }, m.name),
@@ -414,7 +416,7 @@ async function Collect() {
       h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
         h("div", { class: "s" }, [m.father_name, m.mobile, m.area].filter(Boolean).join(" · "))),
-      duePill(m))) : [h("div", { class: "empty" }, filter === "due" && !q ? "Everyone has paid. 🎉" : "No one found.")]));
+      duePill(m), tickBtn(m))) : [h("div", { class: "empty" }, filter === "due" && !q ? "Everyone has paid. 🎉" : "No one found.")]));
   };
   const search = input({ placeholder: "Search name or mobile", type: "search", oninput: e => { q = e.target.value; draw(); } });
   draw();
@@ -471,7 +473,7 @@ async function Home() {
       h("div", { class: "stat" }, h("div", { class: "label" }, "This month"), h("div", { class: "value" }, money(s.month)),
         h("div", { class: "sub" }, `${s.month_receipts} payments · expected ${money(s.expected)}`)),
       h("div", { class: "stat click" + (s.to_settle ? " alert" : ""), onclick: () => go("settle") },
-        h("div", { class: "label" }, "With sub admins (not settled)"), h("div", { class: "value" }, money(s.to_settle)),
+        h("div", { class: "label" }, "With area admins (not settled)"), h("div", { class: "value" }, money(s.to_settle)),
         h("div", { class: "sub" }, s.to_settle ? `${s.to_settle_count} payments · tap to settle` : "All settled ✓")),
       h("div", { class: "stat click", onclick: () => { sessionStorage.memberFilter = "due"; go("members"); } },
         h("div", { class: "label" }, "Not paid yet"), h("div", { class: "value" }, s.due_members),
@@ -504,7 +506,7 @@ async function Members() {
       h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
         h("div", { class: "s" }, [m.area, m.mobile, money(m.monthly_fee) + "/mo"].filter(Boolean).join(" · "))),
-      duePill(m))) : [h("div", { class: "empty" }, members.length ? "No one found." : "No members yet. Tap “Add member”.")]));
+      duePill(m), tickBtn(m))) : [h("div", { class: "empty" }, members.length ? "No one found." : "No members yet. Tap “Add member”.")]));
   };
   draw();
   return h("div", null,
@@ -528,7 +530,7 @@ async function memberSheet(id) {
   try { m = await GET("/api/members/" + id); } catch (e) { s.close(); return toast(e.message, true); }
   const line = (a, b) => b ? h("div", { class: "row", style: "padding:6px 0;border-bottom:1px solid #f2f4f7" },
     h("span", { class: "muted", style: "width:120px" }, a), h("span", { class: "grow" }, b)) : null;
-  body.replaceChildren(
+  fill(body, 
     h("div", { class: "head" }, h("div", { class: "avatar" }, initials(m.name)),
       h("div", { class: "grow" }, h("h2", { style: "margin:0" }, m.name), h("div", { class: "muted small" }, `${m.member_no} · ${m.area}`)),
       h("button", { class: "x", onclick: s.close }, "×")),
@@ -584,12 +586,12 @@ async function Areas() {
   return h("div", null,
     h("div", { class: "top" }, h("h1", { class: "grow" }, "Areas"),
       h("button", { class: "btn primary", onclick: () => areaForm(null) }, icon("plus", 18), "Add area")),
-    h("p", { class: "muted small", style: "margin-top:-8px" }, "Give areas to a sub admin on the Sub admins page."),
+    h("p", { class: "muted small", style: "margin-top:-8px" }, "Give areas to an area admin on the Area admins page."),
     h("div", { class: "list" }, areas.length ? areas.map(a => h("div", { class: "item", onclick: () => areaForm(a) },
       h("div", { class: "avatar" }, icon("map", 20)),
       h("div", { class: "grow" },
         h("div", { class: "t" }, a.name, a.active ? "" : " (off)"),
-        h("div", { class: "s" }, a.admin_name ? "Sub admin: " + a.admin_name : "No sub admin yet")),
+        h("div", { class: "s" }, a.admin_name ? "Area admin: " + a.admin_name : "No area admin yet")),
       h("div", { style: "text-align:right" }, h("div", { class: "money" }, money(a.this_month)),
         h("div", { class: "small muted" }, `${a.members} members · this month`))))
       : [h("div", { class: "empty" }, "No areas yet. Tap “Add area”.")]));
@@ -624,13 +626,17 @@ function loginShare(name, username, password, mobile) {
 
 // ---- sub admins
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+/** Round ✓ button on a member row: take the payment straight from the list. */
+const tickBtn = m => m.active ? h("button", { class: "tick-btn" + (m.due_months ? "" : " done"), title: "Take payment",
+  "aria-label": "Take payment from " + m.name, onclick: e => { e.stopPropagation(); paySheet(m.id, refresh); } }, "✓") : null;
+
 const areaChips = areas => areas.length ? areas.map(a => a.name).join(", ") : "No area given";
 
 async function SubAdmins() {
   const [subs, areas] = await Promise.all([GET("/api/subadmins"), GET("/api/areas")]);
   return h("div", null,
-    h("div", { class: "top" }, h("h1", { class: "grow" }, "Sub admins"),
-      h("button", { class: "btn primary", onclick: () => subAdminForm(null, areas) }, icon("plus", 18), "Add sub admin")),
+    h("div", { class: "top" }, h("h1", { class: "grow" }, "Area admins"),
+      h("button", { class: "btn primary", onclick: () => subAdminForm(null, areas) }, icon("plus", 18), "Add area admin")),
     h("p", { class: "muted small", style: "margin-top:-8px" }, "They collect money in their areas on their phone. Only you can add them."),
     h("div", { class: "list" }, subs.length ? subs.map(u => h("div", { class: "item", onclick: () => subAdminForm(u, areas) },
       h("div", { class: "avatar" }, initials(u.name)),
@@ -639,7 +645,7 @@ async function SubAdmins() {
         h("div", { class: "s" }, `${u.username} · ${areaChips(u.areas)}`)),
       u.to_settle ? h("span", { class: "pill wait" }, money(u.to_settle) + " to settle")
                   : h("span", { class: "pill " + (u.active ? "ok" : "off") }, u.active ? "Settled" : "Blocked")))
-      : [h("div", { class: "empty" }, "No sub admins yet. Tap “Add sub admin”.")]));
+      : [h("div", { class: "empty" }, "No area admins yet. Tap “Add area admin”.")]));
 }
 
 function subAdminForm(u, areas) {
@@ -655,8 +661,8 @@ function subAdminForm(u, areas) {
     return h("label", { class: "check", style: "padding:8px 0;border-bottom:1px solid #f2f4f7" }, box,
       h("span", { class: "grow" }, a.name, h("span", { class: "muted small" }, other)));
   });
-  const btn = h("button", { class: "btn primary big" }, u ? "Save" : "Add sub admin");
-  const s = sheet(u ? u.name : "Add sub admin", u ? "Username: " + u.username : "They sign in with this username and password", err,
+  const btn = h("button", { class: "btn primary big" }, u ? "Save" : "Add area admin");
+  const s = sheet(u ? u.name : "Add area admin", u ? "Username: " + u.username : "They sign in with this username and password", err,
     h("div", { class: "grid2" }, field("Name", f.name), field("Mobile", f.mobile)),
     u ? null : h("div", { class: "grid2" }, field("Username", f.username), field("First password", f.password)),
     h("label", { class: "f" }, h("span", null, "Areas they collect in"),
@@ -709,34 +715,43 @@ async function Settle() {
     })), box);
 }
 
+const ymLabel = ym => { const [y, m] = ym.split("-"); return `${MONTHS[+m - 1]} ${y}`; };
+const isThisMonth = ym => ym === today().slice(0, 7);
+
 function settleTab(subs, total) {
-  if (!subs.length) return h("div", { class: "list" }, h("div", { class: "empty" }, "No sub admins yet."));
+  if (!subs.length) return h("div", { class: "list" }, h("div", { class: "empty" }, "No area admins yet."));
   return h("div", null,
     h("p", { class: "muted small", style: "margin-top:0" },
-      "Money sub admins collected and still have. When they give you the cash, tap “Mark settled”."),
+      "Cash area admins collected and still have, month by month. On the 1st–3rd, when they give you last month's cash, tap “Mark settled”."),
     subs.map(u => h("div", { class: "card" },
       h("div", { class: "row" },
         h("div", { class: "avatar" }, initials(u.name)),
         h("div", { class: "grow" }, h("b", null, u.name), h("div", { class: "small muted" }, areaChips(u.areas))),
         h("div", { style: "text-align:right" },
           h("div", { class: "money", style: "font-size:20px" + (u.to_settle ? "" : ";color:var(--good)") }, money(u.to_settle)),
-          h("div", { class: "small muted" }, u.to_settle ? plural(u.to_settle_count, "payment") :
+          h("div", { class: "small muted" }, u.to_settle ? "with them" :
             u.last_settled ? "Settled " + istDate(u.last_settled) : "Nothing collected"))),
-      h("div", { class: "row", style: "margin-top:12px" },
-        h("button", { class: "btn ghost grow", onclick: () => subAdminMoney(u) }, "See details"),
-        u.to_settle ? h("button", { class: "btn primary grow", onclick: () => confirmSettle(u) }, "Mark settled " + money(u.to_settle)) : null))));
+      u.months.length ? h("div", { class: "months-list" }, u.months.map(m => h("div", { class: "month-row" },
+        h("div", { class: "grow" },
+          h("b", null, ymLabel(m.month), isThisMonth(m.month) ? h("span", { class: "muted small" }, " (so far)") : null),
+          h("div", { class: "small muted" }, plural(m.payments, "payment"))),
+        h("div", { class: "money" }, money(m.amount)),
+        h("button", { class: "btn small " + (isThisMonth(m.month) ? "ghost" : "primary"), onclick: () => confirmSettle(u, m) }, "Mark settled"))))
+        : null,
+      h("button", { class: "btn ghost", style: "width:100%;margin-top:10px", onclick: () => subAdminMoney(u) }, "See details"))));
 }
 
-function confirmSettle(u) {
+function confirmSettle(u, m) {
   const err = errorBox();
-  const btn = h("button", { class: "btn primary big" }, `Yes, I got ${money(u.to_settle)}`);
-  const s = sheet("Mark as settled?", u.name,
-    h("div", { class: "total" }, h("div", { class: "money" }, money(u.to_settle)), h("div", { class: "small muted" }, `${plural(u.to_settle_count, "payment")} · ${areaChips(u.areas)}`)),
-    h("p", { class: "muted" }, `Did ${u.name.split(" ")[0]} give you this cash? After this, these payments show as Settled.`),
+  const btn = h("button", { class: "btn primary big" }, `Yes, I got ${money(m.amount)}`);
+  const s = sheet("Mark as settled?", `${u.name} · ${ymLabel(m.month)}`,
+    h("div", { class: "total" }, h("div", { class: "money" }, money(m.amount)),
+      h("div", { class: "small muted" }, `${ymLabel(m.month)} · ${plural(m.payments, "payment")} · ${areaChips(u.areas)}`)),
+    h("p", { class: "muted" }, `Did ${u.name.split(" ")[0]} give you the ${ymLabel(m.month)} cash? After this, these payments show as Settled.`),
     err, btn, h("button", { class: "btn ghost big", style: "margin-top:8px", onclick: () => s.close() }, "Not yet"));
   btn.onclick = busy(btn, err, async () => {
-    const r = await POST(`/api/subadmins/${u.id}/settle`, { amount: u.to_settle });
-    toast(`Settled ${money(r.amount)} from ${u.name}`); s.close(); refresh();
+    const r = await POST(`/api/subadmins/${u.id}/settle`, { amount: m.amount, month: m.month });
+    toast(`Settled ${money(r.amount)} from ${u.name} (${ymLabel(m.month)})`); s.close(); refresh();
   });
 }
 
@@ -793,7 +808,7 @@ async function Settings() {
     out.append(h("div", { class: "card" }, h("h2", null, "Organisation"), err, field("Name (shown on receipts)", org), field("Line at the end of receipts", note), btn));
   } else {
     out.append(h("div", { class: "card" }, h("div", { class: "row" }, h("div", { class: "avatar" }, initials(me.name)),
-      h("div", null, h("b", null, me.name), h("div", { class: "small muted" }, `${me.username} · Sub admin of ${(me.area_names || []).join(", ") || "—"}`)))));
+      h("div", null, h("b", null, me.name), h("div", { class: "small muted" }, `${me.username} · Area admin of ${(me.area_names || []).join(", ") || "—"}`)))));
   }
   out.append(h("div", { class: "card" }, h("h2", null, "My password"), passwordForm(() => render(), false)));
 
@@ -809,7 +824,7 @@ async function Settings() {
         u.id === me.id ? null : h("button", { class: "btn small danger", onclick: () => confirmSheet(`Delete ${u.name}?`,
           "Their login is removed.", "Delete", async () => { await api("DELETE", `/api/users/${u.id}`); toast("Deleted"); refresh(); }) }, "Delete"))));
     out.append(h("div", { class: "card" }, h("h2", null, "Main admins"),
-      h("p", { class: "small muted", style: "margin-top:-4px" }, "People who can do everything. Sub admins are added on the Sub admins page."),
+      h("p", { class: "small muted", style: "margin-top:-4px" }, "People who can do everything. Area admins are added on the Area admins page."),
       list, h("button", { class: "btn", onclick: addAdminForm }, icon("plus", 18), "Add main admin")));
   }
   out.append(h("div", { class: "card install", id: "installCard" }, h("div", { class: "grow" }, h("b", null, "Install the app"),

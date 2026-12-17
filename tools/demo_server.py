@@ -40,6 +40,9 @@ mine = [m["id"] for m in S.list_members(sabir) if m["due_months"]]
 S.take_payment(sabir, mine[0], 2, "CASH"); S.take_payment(sabir, mine[1], 1, "ONLINE", "UPI4471")
 nadia = S.login("nadia", "nadia123")
 S.take_payment(nadia, [m["id"] for m in S.list_members(nadia) if m["due_months"]][0], 1, "CASH")
+with tx() as c:  # one older payment so the month-by-month settle shows two months
+    c.execute("""UPDATE payments SET created_at = created_at - interval '25 days'
+                 WHERE id = (SELECT min(id) FROM payments WHERE collected_by = %s)""", (sabir.id,))
 print("demo ready")
 import uvicorn
 uvicorn.run("app.main:app", host="127.0.0.1", port=8765, log_level="warning")

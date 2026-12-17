@@ -280,6 +280,7 @@ def save_area(admin: User, data: dict, area_id: int | None = None) -> int:
 
 # ---------------------------------------------------------------- sub admins
 UNSETTLED = "p.status = 'PAID' AND p.settlement_id IS NULL"
+MONTH_OF = "to_char(p.created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')"
 
 
 def list_sub_admins(admin: User) -> list[dict]:
@@ -291,7 +292,10 @@ def list_sub_admins(admin: User) -> list[dict]:
                              FROM user_areas ua JOIN areas a ON a.id = ua.area_id WHERE ua.user_id = u.id), '[]') AS areas,
                    (SELECT COALESCE(sum(p.amount), 0) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle,
                    (SELECT count(*) FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED}) AS to_settle_count,
-                   (SELECT max(settled_at) FROM settlements st WHERE st.user_id = u.id) AS last_settled
+                   (SELECT max(settled_at) FROM settlements st WHERE st.user_id = u.id) AS last_settled,
+                   COALESCE((SELECT json_agg(x ORDER BY x.month) FROM (
+                       SELECT {MONTH_OF} AS month, sum(p.amount) AS amount, count(*) AS payments
+                       FROM payments p WHERE p.collected_by = u.id AND {UNSETTLED} GROUP BY 1) x), '[]') AS months
             FROM users u WHERE u.role = 'AREA_ADMIN' AND NOT u.deleted
             ORDER BY to_settle DESC, u.name""").fetchall()
 
@@ -362,13 +366,19 @@ def delete_user(admin: User, user_id: int) -> str:
         return u["name"]
 
 
-def settle(admin: User, user_id: int, amount: int) -> dict:
-    """Main admin got the cash from a sub admin: mark all their unsettled payments as settled."""
+def settle(admin: User, user_id: int, amount: int, month: str = "") -> dict:
+    """Main admin got the cash from an area admin: mark their unsettled payments as settled.
+
+    `month` ("YYYY-MM") settles only what was collected in that month; empty settles everything."""
     _admin(admin)
+    month = _clean(month)
+    if month and not re.fullmatch(r"\d{4}-\d{2}", month):
+        raise Problem("Wrong month.")
     with tx() as c:
         c.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
-        rows = c.execute(f"SELECT p.id, p.amount FROM payments p WHERE p.collected_by = %s AND {UNSETTLED} FOR UPDATE",
-                         (user_id,)).fetchall()
+        rows = c.execute(f"""SELECT p.id, p.amount FROM payments p WHERE p.collected_by = %s AND {UNSETTLED}
+                             {f"AND {MONTH_OF} = %s" if month else ""} FOR UPDATE""",
+                         (user_id, month) if month else (user_id,)).fetchall()
         total = sum(r["amount"] for r in rows)
         if not rows:
             raise Problem("Nothing to settle.")
@@ -377,7 +387,7 @@ def settle(admin: User, user_id: int, amount: int) -> dict:
         sid = c.execute("""INSERT INTO settlements (user_id, amount, payments, settled_by)
                            VALUES (%s, %s, %s, %s) RETURNING id""", (user_id, total, len(rows), admin.id)).fetchone()["id"]
         c.execute("UPDATE payments SET settlement_id = %s WHERE id = ANY(%s)", (sid, [r["id"] for r in rows]))
-        log(c, admin, "SETTLED", f"user {user_id}: {total}")
+        log(c, admin, "SETTLED", f"user {user_id} {month or 'all'}: {total}")
     return {"amount": total, "payments": len(rows)}
 
 
