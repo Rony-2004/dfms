@@ -1,0 +1,786 @@
+/* DFMS Online – the whole app (plain JavaScript, no build step). */
+"use strict";
+
+// ------------------------------------------------------------------ helpers
+const $ = (sel, root = document) => root.querySelector(sel);
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (k === "html") el.innerHTML = v; // only used with our own fixed icon strings
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = !!v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat(9)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+const money = n => "₹" + Number(n || 0).toLocaleString("en-IN");
+const initials = name => (name || "?").split(" ").filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join("");
+const istDate = iso => new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" });
+const istTime = iso => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" });
+const istDay = iso => new Date(iso).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+const monthName = iso => { const [y, m] = iso.split("-"); return `${MONTHS[+m - 1]} ${y}`; };
+const today = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+const firstOfMonth = () => today().slice(0, 8) + "01";
+
+const ICON = {
+  home: '<path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5s6 2 6.5 5.5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.6c2.9.2 4.9 2 5.4 5.4"/>',
+  map: '<path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
+  cash: '<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  down: '<path d="M12 4v12M6 11l6 6 6-6M4 20h16"/>',
+  share: '<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M16 6l-4-4-4 4M12 2v13"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21c.8-4 4-6 8-6s7.2 2 8 6"/>',
+};
+const icon = (name, size = 22) =>
+  h("span", { html: `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICON[name]}</svg>` }).firstChild;
+
+async function api(method, url, data) {
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method, credentials: "same-origin",
+      headers: data ? { "Content-Type": "application/json" } : {},
+      body: data ? JSON.stringify(data) : undefined,
+    });
+  } catch {
+    throw new Error("No internet. Check the connection and try again.");
+  }
+  let out;
+  try { out = await resp.json(); } catch { throw new Error("Server problem. Try again in a minute."); }
+  if (out.login) {
+    if (me) { me = null; document.querySelectorAll(".shade").forEach(s => s.remove()); showLogin(); } // session ended mid-use
+    throw new Error(out.error);
+  }
+  if (!out.ok) throw new Error(out.error || "Something went wrong.");
+  return out.data;
+}
+const GET = url => api("GET", url);
+const POST = (url, d) => api("POST", url, d || {});
+const PUT = (url, d) => api("PUT", url, d || {});
+
+function toast(text, bad = false) {
+  document.querySelectorAll(".toast").forEach(t => t.remove());
+  const t = h("div", { class: "toast" + (bad ? " bad" : "") }, text);
+  document.body.append(t);
+  setTimeout(() => t.remove(), bad ? 4500 : 2600);
+}
+
+function sheet(title, subtitle, ...content) {
+  const close = () => shade.remove();
+  const shade = h("div", { class: "shade", onclick: e => { if (e.target === shade) close(); } },
+    h("div", { class: "sheet" },
+      h("div", { class: "head" },
+        h("div", { class: "grow" }, h("h2", { style: "margin:0" }, title), subtitle ? h("div", { class: "muted small" }, subtitle) : null),
+        h("button", { class: "x", onclick: close, "aria-label": "Close" }, "×")),
+      ...content));
+  document.body.append(shade);
+  shade.close = close;
+  return shade;
+}
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { const all = document.querySelectorAll(".shade"); all.length && all[all.length - 1].remove(); }
+});
+
+/** Wrap a button action: disables it, shows errors in `errBox` (or a toast). */
+function busy(btn, errBox, fn) {
+  return async (...args) => {
+    if (btn.disabled) return;
+    const label = btn.textContent;
+    btn.disabled = true;
+    if (errBox) errBox.classList.add("hidden");
+    try { await fn(...args); }
+    catch (e) {
+      if (errBox) { errBox.textContent = e.message; errBox.classList.remove("hidden"); }
+      else toast(e.message, true);
+    } finally { btn.disabled = false; btn.textContent = label; }
+  };
+}
+
+const field = (label, input) => h("label", { class: "f" }, h("span", null, label), input);
+const input = (attrs) => h("input", { class: "input", ...attrs });
+const errorBox = () => h("div", { class: "error hidden" });
+const spinner = () => h("div", { class: "spin" });
+
+function seg(options, value, onChange, full = false) {
+  const box = h("div", { class: "seg" + (full ? " full" : "") });
+  for (const [val, text] of options) {
+    box.append(h("button", { type: "button", class: val === value ? "on" : "", onclick: () => {
+      box.querySelectorAll("button").forEach(b => b.classList.remove("on"));
+      box.querySelector(`[data-v="${val}"]`).classList.add("on");
+      onChange(val);
+    }, "data-v": val }, text));
+  }
+  return box;
+}
+
+function duePill(m) {
+  if (!m.active) return h("span", { class: "pill off" }, "Off");
+  if (m.due_months > 0) return h("span", { class: "pill due" }, `${m.due_months} mo due · ${money(m.due_amount)}`);
+  if (m.paid_through) return h("span", { class: "pill ok" }, "Paid till " + monthName(m.paid_through));
+  return h("span", { class: "pill ok" }, "Up to date");
+}
+const STATUS = { PENDING: ["wait", "Waiting check"], CONFIRMED: ["ok", "Confirmed"], REJECTED: ["bad", "Rejected"] };
+const statusPill = s => h("span", { class: "pill " + STATUS[s][0] }, STATUS[s][1]);
+
+// ------------------------------------------------------------------ app shell
+let me = null;
+const root = $("#root");
+
+const ADMIN_NAV = [["home", "Home", "home"], ["members", "Members", "users"], ["areas", "Areas", "map"],
+                   ["payments", "Payments", "cash"], ["settings", "Settings", "gear"]];
+const AREA_NAV = [["collect", "Collect", "cash"], ["history", "My collections", "list"], ["settings", "Me", "person"]];
+
+function nav() { return me.is_admin ? ADMIN_NAV : AREA_NAV; }
+function page() {
+  const name = location.hash.replace(/^#\/?/, "").split("?")[0];
+  return nav().some(n => n[0] === name) ? name : nav()[0][0];
+}
+function go(name) { location.hash = "#/" + name; }
+window.addEventListener("hashchange", () => me && render());
+
+function shell(content) {
+  const current = page();
+  const link = ([key, text, ic], cls) => h("a", { href: "#/" + key, class: key === current ? "on" : "" }, icon(ic), h("span", null, text));
+  root.replaceChildren(h("div", { class: "app" },
+    h("nav", { class: "side" },
+      h("div", { class: "logo" }, me.org || "DFMS", h("small", null, me.is_admin ? "Main admin" : "Area admin")),
+      nav().map(n => link(n)),
+      h("div", { class: "who" }, me.name)),
+    h("main", { class: "main" }, content),
+    h("nav", { class: "bottom" }, nav().map(n => link(n)))));
+}
+
+async function render() {
+  const current = page();
+  const box = h("div", null, spinner());
+  shell(box);
+  const pages = { home: Home, members: Members, areas: Areas, payments: Payments, settings: Settings,
+                  collect: Collect, history: History };
+  try { box.replaceChildren(await pages[current]()); }
+  catch (e) { box.replaceChildren(h("div", { class: "error" }, e.message)); }
+}
+const refresh = () => render();
+
+// ------------------------------------------------------------------ sign in
+async function start() {
+  root.replaceChildren(h("div", { class: "auth" }, h("div", { class: "spin" })));
+  try {
+    me = await GET("/api/me");
+  } catch {
+    me = null;
+  }
+  if (!me) return showLogin();
+  if (me.must_change) return showChangePassword(true);
+  render();
+}
+
+/** The big two-part sign-in layout: a colourful story panel + the form. */
+function authLayout(card, org) {
+  const feature = (ic, title, text) => h("div", { class: "feat" }, h("div", { class: "feat-ico" }, icon(ic, 20)),
+    h("div", null, h("b", null, title), h("div", null, text)));
+  return h("div", { class: "auth" },
+    h("div", { class: "auth-art" },
+      h("div", { class: "blob b1" }), h("div", { class: "blob b2" }), h("div", { class: "blob b3" }), h("div", { class: "grid-bg" }),
+      h("div", { class: "art-inner" },
+        h("div", { class: "logo-row" }, h("div", { class: "brand" }, "₹"), h("span", null, org || "DFMS")),
+        h("h1", { class: "headline" }, "Collect fees.", h("br"), h("span", null, "Not headaches.")),
+        h("p", { class: "lead" }, "Every member, every month, every rupee — live on every phone."),
+        h("div", { class: "feats" },
+          feature("users", "Area admins", "Tap a name, pick months, done."),
+          feature("cash", "You stay in control", "Check and confirm every payment."),
+          feature("share", "WhatsApp receipts", "Sent in one tap.")),
+        h("div", { class: "float-card fc1" }, h("div", { class: "fc-tick" }, "✓"),
+          h("div", null, h("b", null, "₹1,500 received"), h("div", null, "Rahim · Sep – Nov"))),
+        h("div", { class: "float-card fc2" }, h("div", { class: "fc-bars" }, h("i"), h("i"), h("i"), h("i"), h("i")),
+          h("div", null, h("b", null, "This month"), h("div", null, "+24% vs last"))))),
+    h("div", { class: "auth-panel" }, h("div", { class: "auth-card" }, card),
+      h("div", { class: "auth-foot" }, "🔒 Secure sign-in · Works on any phone")));
+}
+
+/** Password box with a show / hide eye. */
+function passwordInput(attrs) {
+  const box = input({ type: "password", ...attrs });
+  const eye = h("button", { type: "button", class: "eye", "aria-label": "Show password", onclick: () => {
+    const show = box.type === "password";
+    box.type = show ? "text" : "password";
+    eye.textContent = show ? "Hide" : "Show";
+  } }, "Show");
+  const wrap = h("div", { class: "pw" }, box, eye);
+  wrap.input = box;
+  return wrap;
+}
+
+async function showLogin() {
+  let status = { setup_needed: false, org: "DFMS" };
+  try { status = await GET("/api/status"); } catch (e) { /* offline: still show the form */ }
+  const err = errorBox();
+  const card = h("div");
+  if (status.setup_needed) {
+    const name = input({ placeholder: "Your name" }), user = input({ placeholder: "e.g. admin", autocapitalize: "off" }),
+      pass = input({ type: "password", placeholder: "At least 6 characters" });
+    const btn = h("button", { class: "btn primary big" }, "Create main admin");
+    btn.onclick = busy(btn, err, async () => {
+      await POST("/api/setup", { name: name.value, username: user.value, password: pass.value });
+      start();
+    });
+    card.append(h("div", { class: "hello" }, "👋 Welcome"), h("h2", { class: "auth-title" }, "Set up your account"),
+      h("p", { class: "muted" }, "First time here. Create the main admin login."),
+      err, field("Your name", name), field("Username", user), field("Password", pass), btn);
+  } else {
+    const user = input({ placeholder: "Your username", autocapitalize: "off", autocomplete: "username" }),
+      pw = passwordInput({ placeholder: "Your password", autocomplete: "current-password" });
+    const btn = h("button", { class: "btn primary big glow", type: "submit" }, "Sign in  →");
+    const signIn = busy(btn, err, async () => {
+      await POST("/api/login", { username: user.value, password: pw.input.value });
+      start();
+    });
+    const form = h("form", { onsubmit: e => { e.preventDefault(); signIn(); } },
+      err, field("Username", user), field("Password", pw), btn);
+    card.append(h("div", { class: "hello" }, "👋 Welcome back"), h("h2", { class: "auth-title" }, "Sign in to " + status.org),
+      h("p", { class: "muted" }, "Main admin and area admins use the same page."), form,
+      h("p", { class: "small muted center", style: "margin:16px 0 0" }, "Forgot password? Ask your main admin to reset it."));
+    setTimeout(() => user.focus(), 50);
+  }
+  root.replaceChildren(authLayout(card, status.org));
+}
+
+function passwordForm(onDone, forced) {
+  const err = errorBox();
+  const old = input({ type: "password", autocomplete: "current-password" }),
+    nw = input({ type: "password", autocomplete: "new-password", placeholder: "At least 6 characters" }),
+    again = input({ type: "password", autocomplete: "new-password" });
+  const btn = h("button", { class: "btn primary " + (forced ? "big" : "") }, "Save new password");
+  btn.onclick = busy(btn, err, async () => {
+    if (nw.value !== again.value) throw new Error("The two new passwords are not the same.");
+    await POST("/api/password", { old: old.value, new: nw.value });
+    toast("Password changed");
+    onDone();
+  });
+  return h("div", null, err, field(forced ? "Password you were given" : "Current password", old),
+    field("New password", nw), field("New password again", again), btn);
+}
+
+function showChangePassword(forced) {
+  root.replaceChildren(authLayout(h("div", null,
+    h("div", { class: "hello" }, "🔑 One last step"), h("h2", { class: "auth-title" }, "Choose your password"),
+    h("p", { class: "muted" }, "For safety, set your own password before you start."),
+    passwordForm(start, true),
+    h("p", { class: "center small" }, h("a", { href: "#", onclick: async e => { e.preventDefault(); await POST("/api/logout"); start(); } }, "Sign out"))), me?.org));
+}
+
+// ------------------------------------------------------------------ payment flow (both roles)
+async function paySheet(memberId, after) {
+  const s = sheet("Take payment", null, spinner());
+  const body = s.querySelector(".sheet");
+  let m;
+  try { m = await GET("/api/members/" + memberId); }
+  catch (e) { s.close(); return toast(e.message, true); }
+
+  let months = Math.max(1, m.due_months || 1), mode = "CASH", quote = null, timer = null;
+  const nBox = h("div", { class: "n" }, months);
+  const amount = h("div", { class: "money" }, "…"), covers = h("div", { class: "small muted" }, " ");
+  const ref = input({ placeholder: "UPI / transaction number" });
+  const refBox = h("div", { class: "hidden" }, field("Transaction number", ref));
+  const err = errorBox();
+  const save = h("button", { class: "btn primary big" }, "Save");
+  const chips = h("div", { class: "chips" });
+
+  const setMonths = n => {
+    months = Math.min(60, Math.max(1, n));
+    nBox.textContent = months;
+    chips.querySelectorAll("button").forEach(b => b.classList.toggle("on", +b.dataset.v === months));
+    save.disabled = true;
+    clearTimeout(timer);
+    timer = setTimeout(load, 180);
+  };
+  const load = async () => {
+    const want = months;
+    try {
+      const q = await GET(`/api/members/${memberId}/quote?months=${want}`);
+      if (want !== months) return;
+      quote = q;
+      amount.textContent = money(q.amount);
+      covers.textContent = "For " + q.text;
+      save.textContent = "Save " + money(q.amount);
+      save.disabled = false;
+    } catch (e) { amount.textContent = "—"; covers.textContent = e.message; }
+  };
+  for (const n of [1, 2, 3, 6, 12]) chips.append(h("button", { "data-v": n, onclick: () => setMonths(n) }, n === 1 ? "1 month" : n + " months"));
+
+  save.onclick = busy(save, err, async () => {
+    const r = await POST("/api/payments", { member_id: memberId, months, mode, reference: ref.value });
+    s.close();
+    receiptSheet(r);
+    after && after();
+  });
+
+  body.replaceChildren(
+    h("div", { class: "head" },
+      h("div", { class: "avatar" }, initials(m.name)),
+      h("div", { class: "grow" }, h("h2", { style: "margin:0" }, m.name),
+        h("div", { class: "muted small" }, `${m.area} · ${money(m.monthly_fee)}/month`)),
+      h("button", { class: "x", onclick: s.close }, "×")),
+    h("div", { class: "center", style: "margin-bottom:6px" }, duePill(m)),
+    h("div", { class: "center muted small", style: "margin-top:12px" }, "How many months?"),
+    h("div", { class: "months" },
+      h("button", { class: "step", onclick: () => setMonths(months - 1), "aria-label": "Less" }, "−"),
+      nBox,
+      h("button", { class: "step", onclick: () => setMonths(months + 1), "aria-label": "More" }, "+")),
+    chips,
+    h("div", { class: "total" }, amount, covers),
+    h("div", { style: "margin-bottom:12px" }, seg([["CASH", "Cash"], ["ONLINE", "Online / UPI"]], mode, v => {
+      mode = v; refBox.classList.toggle("hidden", v !== "ONLINE");
+    }, true)),
+    refBox, err, save,
+    me.is_admin ? null : h("p", { class: "small muted center" }, "The main admin will check and confirm this."));
+  setMonths(months);
+}
+
+function receiptText(r) {
+  return [`*${r.org_name}*`, `Receipt: ${r.receipt_no}`, `Member: ${r.member} (${r.member_no})`,
+    `Paid: ${money(r.amount)} (${r.mode === "CASH" ? "Cash" : "Online"})`, `For: ${r.months_text}`,
+    `Date: ${istDate(r.created_at)} ${istTime(r.created_at)}`, r.receipt_note || ""].filter(Boolean).join("\n");
+}
+
+function receiptSheet(r, after) {
+  const wa = r.mobile ? `https://wa.me/91${r.mobile}?text=${encodeURIComponent(receiptText(r))}`
+                      : `https://wa.me/?text=${encodeURIComponent(receiptText(r))}`;
+  const line = (a, b) => h("div", { class: "line" }, h("span", { class: "muted" }, a), h("b", null, b));
+  const s = sheet(r.status === "REJECTED" ? "Rejected payment" : "Payment saved", null,
+    r.status === "REJECTED" ? h("div", { class: "error" }, "Rejected: " + r.reject_reason) : h("div", { class: "tick" }, "✓"),
+    h("div", { class: "receipt" },
+      h("div", { class: "center", style: "margin-bottom:8px" }, h("b", null, r.org_name), h("div", { class: "small muted" }, "Receipt " + r.receipt_no)),
+      line("Member", r.member), line("Member no", r.member_no), line("Area", r.area),
+      line("Amount", money(r.amount)), line("For", r.months_text),
+      line("Paid by", r.mode === "CASH" ? "Cash" : "Online " + (r.reference || "")),
+      line("Date", `${istDate(r.created_at)}, ${istTime(r.created_at)}`),
+      line("Collected by", r.collected_by_name || "—"),
+      line("Status", STATUS[r.status][1])),
+    h("div", { class: "row", style: "margin-top:14px" },
+      h("a", { class: "btn primary grow", href: wa, target: "_blank", rel: "noopener" }, icon("share", 18), "Send on WhatsApp"),
+      h("button", { class: "btn ghost", onclick: () => window.print() }, "Print")),
+    me.is_admin && r.status !== "REJECTED" ? h("div", { class: "row", style: "margin-top:10px" },
+      r.status === "PENDING" ? h("button", { class: "btn grow", onclick: async () => {
+        await POST("/api/payments/confirm", { ids: [r.id] }); toast("Confirmed"); s.close(); after ? after() : refresh();
+      } }, "Confirm") : null,
+      h("button", { class: "btn danger grow", onclick: () => rejectSheet(r, () => { s.close(); after ? after() : refresh(); }) },
+        r.status === "PENDING" ? "Reject" : "Cancel this payment")) : null);
+  return s;
+}
+
+function rejectSheet(p, after) {
+  const err = errorBox();
+  const reason = h("textarea", { class: "input", rows: 2, placeholder: "e.g. Money not received" });
+  const btn = h("button", { class: "btn danger big" }, "Reject payment");
+  const s = sheet("Reject payment?", `${p.member} · ${money(p.amount)} · ${p.receipt_no}`,
+    h("p", { class: "muted" }, "The months of this payment will become unpaid again."),
+    err, field("Reason", reason), btn);
+  btn.onclick = busy(btn, err, async () => {
+    await POST(`/api/payments/${p.id}/reject`, { reason: reason.value });
+    toast("Payment rejected");
+    s.close();
+    after && after();
+  });
+}
+
+async function openReceipt(id, after) {
+  try { receiptSheet(await GET("/api/payments/" + id), after); } catch (e) { toast(e.message, true); }
+}
+
+// ------------------------------------------------------------------ area admin pages
+async function Collect() {
+  const [sum, members] = await Promise.all([GET("/api/summary"), GET("/api/members")]);
+  let filter = "due", q = "";
+  const list = h("div", { class: "list" });
+  const draw = () => {
+    const words = q.toLowerCase();
+    const rows = members.filter(m => (filter === "all" || m.due_months > 0) &&
+      (!words || m.name.toLowerCase().includes(words) || (m.mobile || "").includes(words) || (m.member_no || "").toLowerCase().includes(words)));
+    list.replaceChildren(...(rows.length ? rows.map(m => h("div", { class: "item", onclick: () => paySheet(m.id, refresh) },
+      h("div", { class: "avatar" }, initials(m.name)),
+      h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
+        h("div", { class: "s" }, [m.father_name, m.mobile, m.area].filter(Boolean).join(" · "))),
+      duePill(m))) : [h("div", { class: "empty" }, filter === "due" && !q ? "Everyone has paid. 🎉" : "No one found.")]));
+  };
+  const search = input({ placeholder: "Search name or mobile", type: "search", oninput: e => { q = e.target.value; draw(); } });
+  draw();
+  return h("div", null,
+    h("div", { class: "stat hero", style: "margin-bottom:14px" },
+      h("div", { class: "label" }, "Collected today"),
+      h("div", { class: "value" }, money(sum.today)),
+      h("div", { class: "sub" }, `from ${sum.today_people} ${sum.today_people === 1 ? "person" : "people"} · ${(me.area_names || []).join(", ") || "No area yet"}`)),
+    h("div", { class: "row", style: "margin-bottom:12px" },
+      h("div", { class: "search" }, icon("search", 18), search)),
+    h("div", { style: "margin-bottom:12px" }, seg([["due", `Not paid (${sum.due_members})`], ["all", `Everyone (${members.length})`]], filter, v => { filter = v; draw(); }, true)),
+    list);
+}
+
+async function History() {
+  const from = new Date(Date.now() - 30 * 864e5).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const rows = await GET(`/api/payments?mine=1&day_from=${from}`);
+  const byDay = {};
+  for (const r of rows) (byDay[istDay(r.created_at)] ||= []).push(r);
+  const out = h("div", null, h("div", { class: "top" }, h("h1", null, "My collections")),
+    h("p", { class: "muted small", style: "margin-top:-10px" }, "Last 30 days. \"Waiting check\" means the main admin has not confirmed it yet."));
+  if (!rows.length) out.append(h("div", { class: "list" }, h("div", { class: "empty" }, "Nothing collected yet.")));
+  for (const [day, items] of Object.entries(byDay)) {
+    const total = items.filter(i => i.status !== "REJECTED").reduce((a, b) => a + b.amount, 0);
+    out.append(h("div", { class: "group-title row" }, h("span", null, day === today() ? "Today" : istDate(day)), h("span", { class: "right" }, money(total))),
+      h("div", { class: "list" }, items.map(p => paymentItem(p, false))));
+  }
+  return out;
+}
+
+function paymentItem(p, withArea = true, checkbox = null) {
+  return h("div", { class: "item", onclick: e => { if (e.target.tagName !== "INPUT") openReceipt(p.id, refresh); } },
+    checkbox,
+    h("div", { class: "grow" },
+      h("div", { class: "t" }, p.member),
+      h("div", { class: "s" }, [p.months_text, withArea ? p.area : null, p.collected_by ? "by " + p.collected_by : null,
+        istTime(p.created_at)].filter(Boolean).join(" · ")),
+      p.status === "REJECTED" && p.reject_reason ? h("div", { class: "s", style: "color:var(--bad)" }, p.reject_reason) : null),
+    h("div", { style: "text-align:right" }, h("div", { class: "money" }, money(p.amount)), statusPill(p.status)));
+}
+
+// ------------------------------------------------------------------ main admin pages
+async function Home() {
+  const s = await GET("/api/summary");
+  const max = Math.max(1, ...s.chart.map(c => c.total));
+  return h("div", null,
+    h("div", { class: "top" }, h("div", { class: "grow" }, h("h1", null, "Hello, " + me.name.split(" ")[0]),
+      h("div", { class: "muted" }, new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", timeZone: "Asia/Kolkata" })))),
+    h("div", { class: "stats" },
+      h("div", { class: "stat hero" }, h("div", { class: "label" }, "Today"), h("div", { class: "value" }, money(s.today)),
+        h("div", { class: "sub" }, `${s.today_people} people paid`)),
+      h("div", { class: "stat" }, h("div", { class: "label" }, "This month"), h("div", { class: "value" }, money(s.month)),
+        h("div", { class: "sub" }, `${s.month_receipts} payments · expected ${money(s.expected)}`)),
+      h("div", { class: "stat click" + (s.pending ? " alert" : ""), onclick: () => go("payments") },
+        h("div", { class: "label" }, "Waiting for your check"), h("div", { class: "value" }, s.pending),
+        h("div", { class: "sub" }, s.pending ? money(s.pending_amount) + " · tap to check" : "All checked")),
+      h("div", { class: "stat click", onclick: () => { sessionStorage.memberFilter = "due"; go("members"); } },
+        h("div", { class: "label" }, "Not paid yet"), h("div", { class: "value" }, s.due_members),
+        h("div", { class: "sub" }, `of ${s.members} members · ${money(s.due_amount)} due`))),
+    h("div", { class: "card" }, h("h2", null, "Last 6 months"),
+      h("div", { class: "bars" }, s.chart.map((c, i) => h("div", { class: "b" + (i === s.chart.length - 1 ? " now" : "") },
+        h("span", { class: "v" }, c.total ? money(c.total) : ""),
+        h("i", { style: `height:${Math.round(c.total / max * 100)}%` }), c.label)))),
+    s.top_due.length ? h("div", null, h("div", { class: "group-title" }, "Most due"),
+      h("div", { class: "list" }, s.top_due.map(m => h("div", { class: "item", onclick: () => memberSheet(m.id) },
+        h("div", { class: "avatar" }, initials(m.name)),
+        h("div", { class: "grow" }, h("div", { class: "t" }, m.name), h("div", { class: "s" }, m.area)),
+        duePill(m))))) : null);
+}
+
+async function Members() {
+  const [members, areas] = await Promise.all([GET("/api/members?all=1"), GET("/api/areas")]);
+  let filter = sessionStorage.memberFilter || "active", q = "", area = "";
+  delete sessionStorage.memberFilter;
+  const list = h("div", { class: "list" });
+  const count = h("span", { class: "muted small" });
+  const draw = () => {
+    const words = q.toLowerCase();
+    const rows = members.filter(m =>
+      (filter === "off" ? !m.active : m.active) && (filter !== "due" || m.due_months > 0) &&
+      (!area || m.area_id === +area) &&
+      (!words || m.name.toLowerCase().includes(words) || (m.mobile || "").includes(words) || (m.member_no || "").toLowerCase().includes(words)));
+    count.textContent = `${rows.length} shown`;
+    list.replaceChildren(...(rows.length ? rows.map(m => h("div", { class: "item", onclick: () => memberSheet(m.id) },
+      h("div", { class: "avatar" }, initials(m.name)),
+      h("div", { class: "grow" }, h("div", { class: "t" }, m.name),
+        h("div", { class: "s" }, [m.area, m.mobile, money(m.monthly_fee) + "/mo"].filter(Boolean).join(" · "))),
+      duePill(m))) : [h("div", { class: "empty" }, members.length ? "No one found." : "No members yet. Tap “Add member”.")]));
+  };
+  draw();
+  return h("div", null,
+    h("div", { class: "top" }, h("h1", { class: "grow" }, "Members"),
+      h("a", { class: "btn ghost small", href: "/export/members.csv" }, icon("down", 16), "Excel"),
+      h("button", { class: "btn primary", onclick: () => memberForm(null, areas) }, icon("plus", 18), "Add member")),
+    h("div", { class: "row wrap", style: "margin-bottom:12px" },
+      h("div", { class: "search", style: "min-width:200px" }, icon("search", 18),
+        input({ type: "search", placeholder: "Search name, mobile or number", oninput: e => { q = e.target.value; draw(); } })),
+      h("select", { class: "input", style: "width:auto", onchange: e => { area = e.target.value; draw(); } },
+        h("option", { value: "" }, "All areas"), areas.map(a => h("option", { value: a.id }, a.name)))),
+    h("div", { class: "row wrap", style: "margin-bottom:12px" },
+      seg([["active", "All"], ["due", "Not paid"], ["off", "Turned off"]], filter, v => { filter = v; draw(); }), count),
+    list);
+}
+
+async function memberSheet(id) {
+  const s = sheet("Member", null, spinner());
+  const body = s.querySelector(".sheet");
+  let m;
+  try { m = await GET("/api/members/" + id); } catch (e) { s.close(); return toast(e.message, true); }
+  const line = (a, b) => b ? h("div", { class: "row", style: "padding:6px 0;border-bottom:1px solid #f2f4f7" },
+    h("span", { class: "muted", style: "width:120px" }, a), h("span", { class: "grow" }, b)) : null;
+  body.replaceChildren(
+    h("div", { class: "head" }, h("div", { class: "avatar" }, initials(m.name)),
+      h("div", { class: "grow" }, h("h2", { style: "margin:0" }, m.name), h("div", { class: "muted small" }, `${m.member_no} · ${m.area}`)),
+      h("button", { class: "x", onclick: s.close }, "×")),
+    h("div", { style: "margin-bottom:12px" }, duePill(m)),
+    m.active ? h("button", { class: "btn primary big", style: "margin-bottom:14px", onclick: () => { s.close(); paySheet(m.id, refresh); } }, "Take payment") : null,
+    line("Father / husband", m.father_name), line("Mobile", m.mobile), line("Monthly fee", money(m.monthly_fee)),
+    line("Joined", istDate(m.joined_on)), line("Address", m.address), line("Notes", m.notes),
+    h("div", { class: "group-title" }, "Payments"),
+    m.payments.length ? h("div", { class: "list", style: "box-shadow:none;border:1px solid var(--line)" },
+      m.payments.map(p => h("div", { class: "item", onclick: () => openReceipt(p.id, () => { s.close(); refresh(); }) },
+        h("div", { class: "grow" }, h("div", { class: "t" }, p.months_text), h("div", { class: "s" }, `${istDate(p.created_at)} · ${p.receipt_no}`)),
+        h("div", { style: "text-align:right" }, h("div", { class: "money" }, money(p.amount)), statusPill(p.status)))))
+      : h("p", { class: "muted" }, "No payments yet."),
+    h("div", { class: "row", style: "margin-top:14px" },
+      h("button", { class: "btn grow", onclick: async () => { s.close(); memberForm(m, await GET("/api/areas")); } }, "Edit"),
+      h("button", { class: "btn ghost grow", onclick: async () => {
+        await POST(`/api/members/${m.id}/active`, { active: !m.active });
+        toast(m.active ? "Member turned off" : "Member turned on"); s.close(); refresh();
+      } }, m.active ? "Turn off" : "Turn on")));
+}
+
+function memberForm(m, areas) {
+  const err = errorBox();
+  const f = {
+    name: input({ value: m?.name || "" }), father_name: input({ value: m?.father_name || "" }),
+    mobile: input({ value: m?.mobile || "", inputmode: "numeric", placeholder: "10 digits" }),
+    area_id: h("select", { class: "input" }, h("option", { value: "" }, "Choose area"),
+      areas.filter(a => a.active || a.id === m?.area_id).map(a => h("option", { value: a.id }, a.name))),
+    monthly_fee: input({ value: m?.monthly_fee || "", inputmode: "numeric", placeholder: "e.g. 300" }),
+    joined_on: input({ type: "date", value: m ? m.joined_on : today() }),
+    address: input({ value: m?.address || "" }), notes: input({ value: m?.notes || "" }),
+  };
+  if (m) f.area_id.value = m.area_id;
+  else if (areas.length === 1) f.area_id.value = areas[0].id;
+  const btn = h("button", { class: "btn primary big" }, m ? "Save changes" : "Add member");
+  const s = sheet(m ? "Edit member" : "Add member", m ? m.member_no : null, err,
+    field("Full name", f.name), field("Father / husband name", f.father_name),
+    h("div", { class: "grid2" }, field("Mobile", f.mobile), field("Area", f.area_id)),
+    h("div", { class: "grid2" }, field("Monthly fee (₹)", f.monthly_fee), field("Joined on", f.joined_on)),
+    m ? h("p", { class: "small muted", style: "margin-top:-6px" }, "If you change the fee, it applies from this month. Old months keep the old fee.") : null,
+    field("Address", f.address), field("Notes", f.notes), btn);
+  btn.onclick = busy(btn, err, async () => {
+    const data = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
+    if (m) await PUT("/api/members/" + m.id, data); else await POST("/api/members", data);
+    toast(m ? "Saved" : "Member added");
+    s.close(); refresh();
+  });
+  if (!areas.length) err.textContent = "Add an area first (Areas page).", err.classList.remove("hidden");
+}
+
+async function Areas() {
+  const areas = await GET("/api/areas");
+  return h("div", null,
+    h("div", { class: "top" }, h("h1", { class: "grow" }, "Areas"),
+      h("button", { class: "btn primary", onclick: () => areaForm(null) }, icon("plus", 18), "Add area")),
+    h("p", { class: "muted small", style: "margin-top:-8px" }, "Each area can have one area admin. They collect money from the members of their area on their phone."),
+    h("div", { class: "list" }, areas.length ? areas.map(a => h("div", { class: "item", onclick: () => areaForm(a) },
+      h("div", { class: "avatar" }, icon("map", 20)),
+      h("div", { class: "grow" },
+        h("div", { class: "t" }, a.name, a.active ? "" : " (off)"),
+        h("div", { class: "s" }, a.admin_name ? `Area admin: ${a.admin_name} (${a.admin_username})` : "No area admin yet")),
+      h("div", { style: "text-align:right" }, h("div", { class: "money" }, money(a.this_month)),
+        h("div", { class: "small muted" }, `${a.members} members`))))
+      : [h("div", { class: "empty" }, "No areas yet. Tap “Add area”.")]));
+}
+
+async function areaForm(a) {
+  const admins = await GET("/api/area-admins");
+  const err = errorBox();
+  const name = input({ value: a?.name || "", placeholder: "e.g. Park Circus" });
+  const who = h("select", { class: "input" },
+    h("option", { value: "none" }, "Nobody yet"),
+    admins.map(u => h("option", { value: "u" + u.id }, `${u.name} (${u.username})`)),
+    h("option", { value: "new" }, "+ New area admin"));
+  who.value = a?.admin_id ? "u" + a.admin_id : (a ? "none" : "new");
+  const nw = { name: input({ placeholder: "Full name" }), mobile: input({ inputmode: "numeric", placeholder: "10 digits" }),
+    username: input({ placeholder: "e.g. sabir", autocapitalize: "off" }),
+    password: input({ value: "dfms" + Math.floor(1000 + Math.random() * 9000) }) };
+  const newBox = h("div", { class: "card", style: "background:#f9fafb;box-shadow:none;border:1px solid var(--line)" },
+    h("div", { class: "small muted", style: "margin-bottom:10px" }, "They will sign in with this username and password, then choose their own password."),
+    h("div", { class: "grid2" }, field("Name", nw.name), field("Mobile", nw.mobile)),
+    h("div", { class: "grid2" }, field("Username", nw.username), field("First password", nw.password)));
+  const sync = () => newBox.classList.toggle("hidden", who.value !== "new");
+  who.onchange = sync; sync();
+  let active = a ? a.active : true;
+  const btn = h("button", { class: "btn primary big" }, a ? "Save" : "Add area");
+  const s = sheet(a ? "Edit area" : "Add area", null, err, field("Area name", name), field("Area admin", who), newBox,
+    a ? h("label", { class: "check", style: "margin-bottom:14px" }, h("input", { type: "checkbox", checked: !active, onchange: e => active = !e.target.checked }), "Turn this area off") : null,
+    btn,
+    a?.admin_id ? h("div", { class: "row", style: "margin-top:12px" },
+      h("button", { class: "btn ghost grow", onclick: async () => {
+        const r = await POST(`/api/users/${a.admin_id}/reset`);
+        loginShare(a.admin_name, a.admin_username, r.password, a.admin_mobile);
+      } }, "New password for " + a.admin_name.split(" ")[0]),
+      h("button", { class: "btn ghost", onclick: async () => {
+        await POST(`/api/users/${a.admin_id}/active`, { active: !a.admin_active });
+        toast(a.admin_active ? "Login turned off" : "Login turned on"); s.close(); refresh();
+      } }, a.admin_active ? "Turn login off" : "Turn login on")) : null);
+  btn.onclick = busy(btn, err, async () => {
+    let admin = { kind: "keep" };
+    if (who.value === "none") admin = { kind: "none" };
+    else if (who.value === "new") admin = { kind: "new", ...Object.fromEntries(Object.entries(nw).map(([k, el]) => [k, el.value])) };
+    else admin = { kind: "existing", user_id: +who.value.slice(1) };
+    const data = { name: name.value, active, admin };
+    if (a) await PUT("/api/areas/" + a.id, data); else await POST("/api/areas", data);
+    s.close(); refresh();
+    if (admin.kind === "new") loginShare(nw.name.value, nw.username.value.trim().toLowerCase(), nw.password.value, nw.mobile.value);
+    else toast("Saved");
+  });
+}
+
+function loginShare(name, username, password, mobile) {
+  const text = `Hello ${name}, your DFMS login:\nWebsite: ${location.origin}\nUsername: ${username}\nPassword: ${password}\nOpen the website, sign in and choose your own password. Tip: use "Add to Home screen" to install the app.`;
+  const digits = (mobile || "").replace(/\D/g, "").slice(-10);
+  sheet("Login ready", "Send these details to " + name,
+    h("div", { class: "receipt", style: "white-space:pre-wrap" }, text),
+    h("div", { class: "row", style: "margin-top:14px" },
+      h("a", { class: "btn primary grow", target: "_blank", rel: "noopener",
+        href: `https://wa.me/${digits.length === 10 ? "91" + digits : ""}?text=${encodeURIComponent(text)}` }, icon("share", 18), "Send on WhatsApp"),
+      h("button", { class: "btn ghost", onclick: () => navigator.clipboard?.writeText(text).then(() => toast("Copied")) }, "Copy")));
+}
+
+async function Payments() {
+  let tab = sessionStorage.payTab || "check";
+  const box = h("div");
+  const [areas, pending] = await Promise.all([GET("/api/areas"), GET("/api/payments?status=PENDING")]);
+  const tabs = seg([["check", `To check (${pending.length})`], ["all", "All payments"]], tab, v => {
+    tab = sessionStorage.payTab = v; draw();
+  });
+  const draw = () => box.replaceChildren(tab === "check" ? checkTab(pending) : allTab(areas));
+  draw();
+  return h("div", null, h("div", { class: "top" }, h("h1", { class: "grow" }, "Payments")),
+    h("div", { style: "margin-bottom:14px" }, tabs), box);
+}
+
+function checkTab(rows) {
+  if (!rows.length) return h("div", { class: "list" }, h("div", { class: "empty" }, "Nothing to check. All payments from area admins are confirmed. ✓"));
+  const picked = new Set();
+  const total = h("b");
+  const confirmSel = h("button", { class: "btn primary" }, "Confirm selected");
+  const update = () => {
+    const sum = rows.filter(r => picked.has(r.id)).reduce((a, b) => a + b.amount, 0);
+    total.textContent = picked.size ? `${picked.size} selected · ${money(sum)}` : "";
+    confirmSel.disabled = !picked.size;
+  };
+  const confirm = async ids => {
+    const n = await POST("/api/payments/confirm", { ids });
+    toast(`${n} payment${n === 1 ? "" : "s"} confirmed`); refresh();
+  };
+  confirmSel.onclick = busy(confirmSel, null, () => confirm([...picked]));
+  const all = h("button", { class: "btn" }, `Confirm all (${money(rows.reduce((a, b) => a + b.amount, 0))})`);
+  all.onclick = busy(all, null, () => confirm(rows.map(r => r.id)));
+  const byWho = {};
+  for (const r of rows) (byWho[`${r.collected_by || "?"} · ${r.area}`] ||= []).push(r);
+  update();
+  return h("div", null,
+    h("p", { class: "muted small", style: "margin-top:0" }, "Money taken by area admins. Check you got it, then confirm. Tap a payment to see it or reject it."),
+    h("div", { class: "row wrap", style: "margin-bottom:12px" }, confirmSel, all, total),
+    Object.entries(byWho).map(([who, items]) => h("div", null,
+      h("div", { class: "group-title row" }, h("span", null, who), h("span", { class: "right" }, money(items.reduce((a, b) => a + b.amount, 0)))),
+      h("div", { class: "list" }, items.map(p => paymentItem(p, false,
+        h("input", { type: "checkbox", style: "width:20px;height:20px;accent-color:var(--brand)",
+          onchange: e => { e.target.checked ? picked.add(p.id) : picked.delete(p.id); update(); } })))))));
+}
+
+function allTab(areas) {
+  const from = input({ type: "date", value: firstOfMonth(), style: "width:auto" });
+  const to = input({ type: "date", value: today(), style: "width:auto" });
+  const area = h("select", { class: "input", style: "width:auto" }, h("option", { value: "" }, "All areas"), areas.map(a => h("option", { value: a.id }, a.name)));
+  const q = input({ type: "search", placeholder: "Name or receipt no", style: "width:auto;min-width:160px" });
+  const list = h("div"), sum = h("div", { class: "muted" });
+  const excel = h("a", { class: "btn ghost small" }, icon("down", 16), "Excel");
+  const load = async () => {
+    const params = new URLSearchParams({ day_from: from.value, day_to: to.value, area: area.value || 0, q: q.value });
+    excel.href = "/export/payments.csv?" + params;
+    list.replaceChildren(spinner());
+    try {
+      const rows = await GET("/api/payments?" + params);
+      const ok = rows.filter(r => r.status !== "REJECTED");
+      sum.replaceChildren(h("b", { class: "money", style: "color:var(--text)" }, money(ok.reduce((a, b) => a + b.amount, 0))), ` from ${ok.length} payments`);
+      list.replaceChildren(h("div", { class: "list" }, rows.length ? rows.map(p => paymentItem(p)) : h("div", { class: "empty" }, "No payments in these dates.")));
+    } catch (e) { list.replaceChildren(h("div", { class: "error" }, e.message)); }
+  };
+  let t; q.oninput = () => { clearTimeout(t); t = setTimeout(load, 300); };
+  [from, to, area].forEach(el => el.onchange = load);
+  load();
+  return h("div", null,
+    h("div", { class: "row wrap", style: "margin-bottom:12px" }, h("span", { class: "small muted" }, "From"), from, h("span", { class: "small muted" }, "to"), to, area, q),
+    h("div", { class: "row", style: "margin-bottom:10px" }, sum, h("span", { class: "right" }, excel)), list);
+}
+
+async function Settings() {
+  const out = h("div", null, h("div", { class: "top" }, h("h1", null, me.is_admin ? "Settings" : "Me")));
+  if (me.is_admin) {
+    const st = await GET("/api/settings");
+    const err = errorBox();
+    const org = input({ value: st.org_name }), note = input({ value: st.receipt_note });
+    const btn = h("button", { class: "btn primary" }, "Save");
+    btn.onclick = busy(btn, err, async () => { await PUT("/api/settings", { org_name: org.value, receipt_note: note.value }); me.org = org.value; toast("Saved"); render(); });
+    out.append(h("div", { class: "card" }, h("h2", null, "Organisation"), err, field("Name (shown on receipts)", org), field("Line at the end of receipts", note), btn));
+  } else {
+    out.append(h("div", { class: "card" }, h("div", { class: "row" }, h("div", { class: "avatar" }, initials(me.name)),
+      h("div", null, h("b", null, me.name), h("div", { class: "small muted" }, `${me.username} · Area admin of ${(me.area_names || []).join(", ") || "—"}`)))));
+  }
+  out.append(h("div", { class: "card" }, h("h2", null, "My password"), passwordForm(() => render(), false)));
+
+  if (me.is_admin) {
+    const admins = await GET("/api/admins");
+    const list = h("div", { class: "list", style: "box-shadow:none;border:1px solid var(--line);margin-bottom:12px" },
+      admins.map(u => h("div", { class: "item", style: "cursor:default" },
+        h("div", { class: "avatar" }, initials(u.name)),
+        h("div", { class: "grow" }, h("div", { class: "t" }, u.name + (u.id === me.id ? " (you)" : "")), h("div", { class: "s" }, u.username)),
+        u.id === me.id ? null : h("button", { class: "btn small ghost", onclick: async () => {
+          await POST(`/api/users/${u.id}/active`, { active: !u.active }); refresh();
+        } }, u.active ? "Turn off" : "Turn on"))));
+    out.append(h("div", { class: "card" }, h("h2", null, "Main admins"),
+      h("p", { class: "small muted", style: "margin-top:-4px" }, "People who can do everything. Area admins are added on the Areas page."),
+      list, h("button", { class: "btn", onclick: addAdminForm }, icon("plus", 18), "Add main admin")));
+  }
+  out.append(h("div", { class: "card install", id: "installCard" }, h("div", { class: "grow" }, h("b", null, "Install the app"),
+    h("div", { class: "small muted" }, "Puts DFMS on your home screen like a normal app.")),
+    h("button", { class: "btn primary", onclick: installApp }, "Install")));
+  out.append(h("button", { class: "btn danger big", onclick: async () => { await POST("/api/logout"); me = null; location.hash = ""; start(); } }, "Sign out"));
+  setTimeout(showInstall, 0);
+  return out;
+}
+
+function addAdminForm() {
+  const err = errorBox();
+  const f = { name: input(), mobile: input({ inputmode: "numeric" }), username: input({ autocapitalize: "off" }),
+    password: input({ value: "dfms" + Math.floor(1000 + Math.random() * 9000) }) };
+  const btn = h("button", { class: "btn primary big" }, "Add main admin");
+  const s = sheet("Add main admin", "Can see and change everything", err,
+    h("div", { class: "grid2" }, field("Name", f.name), field("Mobile", f.mobile)),
+    h("div", { class: "grid2" }, field("Username", f.username), field("First password", f.password)), btn);
+  btn.onclick = busy(btn, err, async () => {
+    const data = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
+    const r = await POST("/api/admins", data);
+    s.close(); refresh();
+    loginShare(data.name, data.username.trim().toLowerCase(), r.password, data.mobile);
+  });
+}
+
+// ------------------------------------------------------------------ install as app
+let installPrompt = null;
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); installPrompt = e; showInstall(); });
+function showInstall() { const c = $("#installCard"); if (c && installPrompt) c.classList.add("show"); }
+async function installApp() {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  installPrompt = null;
+  $("#installCard")?.classList.remove("show");
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+start();
